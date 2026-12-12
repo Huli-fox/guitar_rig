@@ -52,7 +52,7 @@ from . import bake, calibrate, diagnostics, filters, keys, magnets, modes, prep,
 from .bake import ROTATION_TOLERANCE
 from .bonemap import SIDES
 from .hand import SIDE_NAMES
-from .jobs import Job, JobError, Temp, check_tweak, end_preview, format_frames, frame_range, scene_fps
+from .jobs import Job, JobError, Temp, check_layers, check_tweak, end_preview, format_frames, frame_range, scene_fps
 from .keys import rotation_path, write_channels
 from .solve.targets import clamp_targets
 
@@ -259,12 +259,6 @@ class Stats:
                 self.largest, self.largest_frame = moved, frame
 
 
-def _check_bake_layers(armature, root):
-    check_tweak((armature, root), BakeError)
-    for owner in (armature, root):
-        keys.replaceable_bake_tracks(owner, BakeError)
-
-
 class BakeJob(Job):
     """Bake the frame range (see the module notes). Raises BakeError or solver.SolveError when the scene is not
     ready; from then on the scene is in the job's hands until `finish` or `cancel`."""
@@ -277,7 +271,7 @@ class BakeJob(Job):
         self.start, self.end = frame_range(scene)
         if self.end < self.start:
             raise BakeError(msg("The frame range is empty."))
-        _check_bake_layers(obj, settings.guitar_root)
+        check_layers((obj, settings.guitar_root), keys.ROLES, BakeError)
         self.setup = setup = solver.prepare(context, rig)
         self.messages = list(setup.messages) + root_messages(setup.root)
         self.paths = {side: chain_path(obj, rig.chains[side]) for side in SIDES}
@@ -366,7 +360,7 @@ class BakeJob(Job):
     def finish(self, context):
         settings = context.scene.gtr
         obj, root = self.rig.armature, self.setup.root
-        _check_bake_layers(obj, root)
+        check_layers((obj, root), keys.ROLES, BakeError)
         frames = np.array(self.frames, dtype=np.float64)
         interpolation = settings.bake_interpolation
         self.rig.set_active(False)
@@ -886,12 +880,15 @@ class ReclampJob(Job):
 
 # Remove --------------------------------------------------------------------------------------------------------
 
-def remove_bake(context):
+def remove_bake(context, rig=None):
     """Remove the bake from the scene's character and guitar (see the module notes). Returns messages."""
     scene = context.scene
     settings = scene.gtr
+    owners = bake_owners(settings)
+    check_layers(owners, keys.ROLES, BakeError)
+    end_preview(settings, rig)
     removed, kept = 0, []
-    for owner in bake_owners(settings):
+    for owner in owners:
         if ROOT_PARENT_PROP in owner:
             restore_root_parent(owner)
         actions, refine = keys.remove_bake(owner)

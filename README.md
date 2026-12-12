@@ -128,6 +128,12 @@ On both the character and `GTR_ROOT`, from the bottom of the NLA up:
 - **GuitarBake**: the solved arm chains, or the guitar, with blend Replace and one key per frame;
 - **GuitarRefine**: an empty Combine layer for your corrections. A re-bake replaces only GuitarBake, so your refine work survives.
 
+Keep each layer on its own track. Multiple strips from the same layer can share a track and an Action.
+If you add a strip from another layer or a hand-made Action, GuitarRig stops before replacing or removing
+the mixed track. It identifies the layer by the Action, so renaming a track does not change its role.
+After the last layer is removed, a retimed source strip or one with animated influence stays in the NLA
+to preserve your edits.
+
 The arm channels:
 - The three mapped bones of each arm (upper arm, forearm, hand) always get rotation keys, in each bone's own rotation mode.
 - Twist bones between them are keyed only if the solve turned them.
@@ -279,7 +285,7 @@ The diagnostics describe the solve, not later Smooth or Re-clamp passes. Remove 
 | Symptom | What to check |
 |---|---|
 | "The IK misses its target" | IK locks, limits or stretch on the arm bones, or a chain that does not reach |
-| "NLA track … mixes GuitarBake with other strips" | Move the other strips to separate tracks in the NLA Editor. Keep GuitarRefine above GuitarBake, then bake again. |
+| "NLA track … mixes … with other strips" | In the NLA Editor, move other strips off the named track. Keep GuitarPrep below GuitarBake and GuitarRefine above it, then retry. |
 | "Played back, the bake is … mm from the solve" | Constraints, drivers or NLA tracks acting on top of the baked arm bones or `GTR_ROOT` |
 | The guitar wobbles between iterations | Lower **Relax**, or raise **Iterations** (Solve > Options) |
 | "The neck aim was limited … the fretting wrist moved … to the neck instead" | The fretting hand was further from the neck than **Max Swing** covers, and the arm made up the rest. Nothing to fix; for a smaller wrist correction check the mount, or raise **Max Swing**. |

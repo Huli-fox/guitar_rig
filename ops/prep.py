@@ -5,7 +5,7 @@ from a script; gtr.remove_prep and gtr.toggle_prep (Show Original)."""
 import bpy
 from bpy.props import BoolProperty
 
-from ..i18n import CONTEXT, tip
+from ..i18n import CONTEXT, report as rpt, tip
 from ..core import keys, prepjob
 from ..rig import build
 from .common import report, tag_redraw
@@ -85,8 +85,12 @@ class GTR_OT_remove_prep(bpy.types.Operator):
         return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context):
-        build.deactivate(context.scene.gtr)
-        report(self, prepjob.remove(context))
+        try:
+            messages = prepjob.remove(context, build.find(context.scene.gtr))
+        except prepjob.PrepError as exc:
+            self.report({'ERROR'}, rpt(exc))
+            return {'CANCELLED'}
+        report(self, messages)
         tag_redraw(context)
         return {'FINISHED'}
 

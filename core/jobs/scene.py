@@ -1,7 +1,7 @@
 """Shared time settings and temporary changes to the evaluated scene."""
 
 from ...i18n import msg
-from .. import keys
+from .. import keys, layers
 from .base import JobError
 
 
@@ -26,12 +26,21 @@ def check_tweak(owners, error_type=JobError):
             raise error_type(msg('{name} is in NLA tweak mode: leave it in the NLA editor first.', name=owner.name))
 
 
+def check_layers(owners, roles, error_type=JobError):
+    """Check every affected owner before changing the first one or ending a preview."""
+    for owner in owners:
+        check_tweak((owner,), error_type)
+        layers.checked_tracks(owner, roles, error_type)
+
+
 def end_preview(settings, rig):
     """Release a Solve Frame preview only after the job has validated its inputs."""
     settings.solve_active = False
     if rig is not None:
         rig.set_active(False)
-    keys.unmute_after_solve(settings.armature)
+    for owner in (settings.armature, settings.rig_armature):
+        if owner is not None:
+            keys.unmute_after_solve(owner)
 
 
 class Temp:

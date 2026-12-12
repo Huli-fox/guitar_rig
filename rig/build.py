@@ -19,6 +19,7 @@ from mathutils import Quaternion, Vector
 from ..i18n import msg
 from ..core import bonemap, ik, keys
 from ..core.bonemap import SIDES
+from ..core.jobs import end_preview
 
 COLLECTION_NAME = "GuitarRig"
 HELPER_PROP = "gtr_helper"      # role of a helper empty
@@ -118,13 +119,7 @@ def find(settings):
 
 def deactivate(settings):
     """Switch the constraints off and forget the shown solve; the bake tracks it muted play again."""
-    settings.solve_active = False
-    rig = find(settings)
-    if rig is not None:
-        rig.set_active(False)
-    for obj in (settings.armature, settings.rig_armature):
-        if obj is not None:
-            keys.unmute_after_solve(obj)
+    end_preview(settings, find(settings))
 
 
 # Building ------------------------------------------------------------------------------------------------------

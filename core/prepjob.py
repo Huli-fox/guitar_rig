@@ -36,7 +36,7 @@ from ..i18n import mark, msg
 from . import bake, bonemap, calibrate, hand, keys, prep
 from .bonemap import SIDES
 from .hand import FRET_FINGERS, FRET_SIDE, PICK_SIDE, PICK_TIPS, SIDE_NAMES
-from .jobs import Job, JobError, Temp, check_tweak, end_preview, format_frames, frame_range, scene_fps
+from .jobs import Job, JobError, Temp, check_layers, end_preview, format_frames, frame_range, scene_fps
 from .keys import rotation_path, write_channels
 
 CONTEXT_S = 1.5             # seconds of mocap sampled beyond each end of the bake range, but not keyed
@@ -260,7 +260,7 @@ class PrepJob(Job):
         if self.strengths.neutral(options.roll_to_twist):
             raise PrepError(msg(
                 'Every tool is off (Intensity 0, or each strength neutral): there is nothing to apply.'))
-        check_tweak((obj,), PrepError)
+        check_layers((obj,), keys.ALL_ROLES, PrepError)
         self.obj = obj
         self.bones = found = find_bones(obj)
         self.messages = list(found.messages)
@@ -452,6 +452,7 @@ class PrepJob(Job):
         """Key the GuitarPrep action and put it into the NLA."""
         settings = context.scene.gtr
         obj = self.obj
+        check_layers((obj,), keys.ALL_ROLES, PrepError)
         frames = np.arange(self.start, self.end + 1, dtype=np.float64)
         interpolation = settings.bake_interpolation
         action = keys.new_action(f"{obj.name}_GuitarPrep", keys.PREP)
@@ -556,11 +557,13 @@ class PrepJob(Job):
 
 # Remove and show -----------------------------------------------------------------------------------------------
 
-def remove(context):
+def remove(context, rig=None):
     """Remove the prep layer from the scene's character; the bake stays. Returns messages."""
     scene = context.scene
     settings = scene.gtr
     obj = settings.armature
+    check_layers((obj,), (keys.PREP,), PrepError)
+    end_preview(settings, rig)
     removed = 0
     for action in keys.remove_prep(obj):
         if action.users == 0:

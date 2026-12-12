@@ -94,8 +94,12 @@ class GTR_OT_remove_bake(bpy.types.Operator):
         return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context):
-        build.deactivate(context.scene.gtr)
-        report(self, baker.remove_bake(context))
+        try:
+            messages = baker.remove_bake(context, build.find(context.scene.gtr))
+        except baker.BakeError as exc:
+            self.report({'ERROR'}, rpt(exc))
+            return {'CANCELLED'}
+        report(self, messages)
         tag_redraw(context)
         return {'FINISHED'}
 
