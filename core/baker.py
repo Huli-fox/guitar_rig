@@ -271,7 +271,7 @@ class BakeJob(Job):
         self.start, self.end = frame_range(scene)
         if self.end < self.start:
             raise BakeError(msg("The frame range is empty."))
-        check_tweak((obj, settings.guitar_root))
+        check_tweak((obj, settings.guitar_root), BakeError)
         settings.solve_active = False
         rig.set_active(False)
         keys.unmute_after_solve(obj)
@@ -626,7 +626,7 @@ class SmoothJob(Job):
         self.frames, self.basis, self.temp = [], {}, None
         if settings.smooth_mode == 'CORRECTION' and keys.ARM in self.found:
             obj, action = self.found[keys.ARM]
-            check_tweak((obj,))
+            check_tweak((obj,), BakeError)
             if rig is not None:
                 rig.set_active(False)
             settings.solve_active = False
@@ -733,7 +733,7 @@ class ReclampJob(Job):
         found = keys.bake_strips(obj).get(keys.ARM)
         if found is None:
             raise BakeError(msg("Bake first: the character has no GuitarBake strip."))
-        check_tweak((obj,))
+        check_tweak((obj,), BakeError)
         strip = found[1]
         self.action, self.slot = strip.action, getattr(strip, "action_slot", None)
         settings.solve_active = False

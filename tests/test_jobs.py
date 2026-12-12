@@ -1,11 +1,18 @@
-"""Shared task lifecycle, including failures before and during finish."""
+"""Shared task lifecycle, scene restoration and job-specific errors."""
 
+import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from guitar_rig.core import jobs
+import bpy
+
+import rigs
+from guitar_rig.core import baker, jobs, keys, prepjob, solver
+from guitar_rig.core.solve import passthrough
 from guitar_rig.ops.job import JobOperator
+from test_baker import BakeTest, animate
+from test_guitar import TMP_DIR
 
 
 class FailingJob(jobs.Job):
@@ -61,3 +68,80 @@ class JobTest(unittest.TestCase):
         scene.gtr.use_scene_frame_range = False
         self.assertEqual(jobs.frame_range(scene), (-5, 5))
         self.assertEqual(jobs.format_frames([1, 2, 3, 4], 2), '1, 2 and 2 more')
+
+
+class LinkedMeshTest(BakeTest):
+    def setUp(self):
+        super().setUp()
+        self.scene.frame_start, self.scene.frame_end = 1, 4
+        self.scene.frame_set(3, subframe=0.25)
+        other = bpy.data.scenes.new('Other')
+        self.addCleanup(bpy.data.scenes.remove, other)
+        self.local = bpy.data.objects.new('Shared', bpy.data.meshes.new('Shared'))
+        other.collection.objects.link(self.local)
+        os.makedirs(TMP_DIR, exist_ok=True)
+        path = os.path.join(TMP_DIR, 'mesh_visibility.blend')
+        bpy.data.libraries.write(path, {self.local})
+        self.local.hide_viewport = True
+        with bpy.data.libraries.load(path, link=True) as (_, loaded):
+            loaded.objects = [self.local.name]
+        self.linked = loaded.objects[0]
+        self.addCleanup(bpy.data.libraries.remove, self.linked.library)
+        self.scene.collection.objects.link(self.linked)
+        self.assertEqual(self.linked.name, self.local.name)
+        self.assertFalse(self.linked.hide_viewport)
+
+    def assert_restored(self):
+        self.assertEqual((self.linked.hide_viewport, self.local.hide_viewport), (False, True))
+        self.assertEqual((self.scene.frame_current, self.scene.frame_subframe), (3, 0.25))
+
+    def test_solve_frame(self):
+        self.assertEqual(bpy.ops.gtr.solve_frame(), {'FINISHED'})
+        self.assert_restored()
+
+    def test_sampling_failure(self):
+        with patch.object(passthrough, 'read_wrists', side_effect=RuntimeError('sampling failed')):
+            with self.assertRaisesRegex(RuntimeError, 'sampling failed'):
+                solver.solve(bpy.context, self.rig)
+        self.assert_restored()
+
+    def test_cancel_bake(self):
+        job = baker.BakeJob(bpy.context, self.rig)
+        job.step(bpy.context)
+        self.assertTrue(self.linked.hide_viewport)
+        job.cancel(bpy.context)
+        self.assert_restored()
+
+
+class SceneJobTest(BakeTest):
+    build_rig = staticmethod(rigs.mmd)
+
+    def test_removed_and_renamed_meshes(self):
+        meshes = [obj for obj in self.scene.objects if obj.type == 'MESH' and not obj.hide_viewport]
+        temp = jobs.Temp(bpy.context, (), (), True)
+        bpy.data.objects.remove(meshes[0])
+        meshes[1].name = 'Renamed'
+        temp.restore()
+        self.assertFalse(any(obj.hide_viewport for obj in meshes[1:]))
+
+    def test_tweak_mode_errors(self):
+        animate(self.obj, self.root, frames=range(1, 5))
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        data = self.obj.animation_data
+        track, strip = keys.bake_strips(self.obj)[keys.ARM]
+        data.nla_tracks.active = track
+        strip.select = True
+        data.use_tweak_mode = True
+        self.addCleanup(setattr, data, 'use_tweak_mode', False)
+        self.assertTrue(data.use_tweak_mode)
+        for job, error, operator in (
+                (baker.BakeJob, baker.BakeError, bpy.ops.gtr.bake),
+                (baker.SmoothJob, baker.BakeError, bpy.ops.gtr.smooth_bake),
+                (baker.ReclampJob, baker.BakeError, bpy.ops.gtr.reclamp),
+                (prepjob.PrepJob, prepjob.PrepError, bpy.ops.gtr.apply_prep)):
+            with self.subTest(job=job.__name__):
+                with self.assertRaisesRegex(jobs.JobError, 'NLA tweak mode') as raised:
+                    job(bpy.context, self.rig)
+                with self.assertRaisesRegex(RuntimeError, 'NLA tweak mode'):
+                    operator()
+                self.assertIs(type(raised.exception), error)

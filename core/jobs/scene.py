@@ -1,7 +1,5 @@
 """Shared time settings and temporary changes to the evaluated scene."""
 
-import bpy
-
 from ...i18n import msg
 from .. import keys
 from .base import JobError
@@ -19,11 +17,13 @@ def frame_range(scene):
     return settings.frame_start, settings.frame_end
 
 
-def check_tweak(owners):
+def check_tweak(owners, error_type=JobError):
     for owner in owners:
-        data = owner.animation_data if owner is not None else None
+        if owner is None:
+            continue
+        data = owner.animation_data
         if data is not None and data.use_tweak_mode:
-            raise JobError(msg('{name} is in NLA tweak mode: leave it in the NLA editor first.', name=owner.name))
+            raise error_type(msg('{name} is in NLA tweak mode: leave it in the NLA editor first.', name=owner.name))
 
 
 class Temp:
@@ -39,7 +39,7 @@ class Temp:
             for obj in scene.objects:
                 if obj.type == 'MESH' and not obj.hide_viewport:
                     obj.hide_viewport = True
-                    self.hidden.append(obj.name)
+                    self.hidden.append(obj)
 
     def unmute(self):
         keys.unmute(self.muted)
@@ -49,10 +49,11 @@ class Temp:
         if self.frame is None:
             return
         self.unmute()
-        for name in self.hidden:
-            obj = bpy.data.objects.get(name)
-            if obj is not None:
+        for obj in self.hidden:
+            try:
                 obj.hide_viewport = False
+            except ReferenceError:
+                pass
         self.hidden = []
         self.scene.frame_set(self.frame[0], subframe=self.frame[1])
         self.frame = None

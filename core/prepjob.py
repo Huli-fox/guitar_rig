@@ -260,7 +260,7 @@ class PrepJob(Job):
         if self.strengths.neutral(options.roll_to_twist):
             raise PrepError(msg(
                 'Every tool is off (Intensity 0, or each strength neutral): there is nothing to apply.'))
-        check_tweak((obj,))
+        check_tweak((obj,), PrepError)
         settings.solve_active = False
         if rig is not None:
             rig.set_active(False)
