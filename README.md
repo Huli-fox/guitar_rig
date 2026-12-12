@@ -126,6 +126,8 @@ from the same bake. Changing Prep settings alone leaves the applied motion in pl
 first, then **Bake**. If you used **Show Original** for comparison, restore the desired Prep state first.
 When you move or split Prep strips, the panels list missing frames based on the NLA playback range
 and extrapolation. A strip entirely outside the bake range with no hold is not a bake input.
+On Blender 4.4 and later, a new bake also records the Action slots of the active Prep strips and
+both Bake strips. Switching slots can change the motion even when the Action name stays the same.
 
 These warnings leave your keys alone. Smooth and Re-clamp edit the existing bake and do not clear a
 warning. After a new bake, repeat any post-processing you want and check your Refine corrections.
@@ -146,15 +148,24 @@ the mixed track. It identifies the layer by the Action, so renaming a track does
 When the last layer is removed, the source stays in the NLA if it was retimed, has animated influence
 or would override an enabled track above it. A constant Action influence is preserved on push-down.
 
-Turn off NLA Solo on the affected objects before **Bake** or **Apply Prep**. If a new layer must go
-under the bottom track, Blender may require GuitarRig to recreate the tracks above it. Manual fades
-are preserved. If moving a track would lose strip animation or modifiers or reorder your own tracks,
-put an empty track below the bottom layer in the NLA Editor and retry.
+Enable NLA evaluation and turn off Solo on the affected objects before **Bake** or **Apply Prep**.
+GuitarRig never turns NLA evaluation back on for you. Keep all GuitarPrep tracks below GuitarBake,
+and all GuitarRefine tracks above it. On replacement, manual tracks stay on the same side of the
+generated layer. If two tracks being replaced straddle a manual track, group them together first.
+
+If a new layer must go under the bottom track, Blender may require GuitarRig to recreate the tracks
+above it. Manual fades and trimmed playback ranges are preserved. If moving a track would lose strip
+animation or modifiers or reorder your own tracks, put an empty track below the bottom layer in the
+NLA Editor and retry.
 
 During a re-bake, GuitarRig keeps the old tracks until both the character and the guitar have been
 written and checked. If writing or checking fails, the previous bake and its diagnostics are restored.
-If a Bake strip, Action or slot changes during Smooth or Re-clamp sampling, the operation stops before
-editing either Action. Check the strips and retry.
+Playback checks both the new strips and the originals before removing anything.
+
+Smooth and Re-clamp edit only the bound Bake slots. If a slot is empty or unassigned, restore the
+original slot or bake again. **Smooth Correction** and **Re-clamp** need the arm strip to play at its
+original time: undo any shift, scaling, repeat or reverse before sampling. If a Bake strip's timing,
+mute state, Action or slot changes during sampling, the operation stops before editing either Action.
 
 The arm channels:
 - The three mapped bones of each arm (upper arm, forearm, hand) always get rotation keys, in each bone's own rotation mode.

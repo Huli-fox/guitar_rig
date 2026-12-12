@@ -1,5 +1,7 @@
 """When a generated layer needs rebuilding, and which edits should leave it alone."""
 
+import json
+import unittest
 from types import SimpleNamespace
 
 import bpy
@@ -154,6 +156,19 @@ class BakeInputsTest(BakeTest):
         self.root.animation_data.nla_tracks.remove(track)
         self.assertIn('bake again', self.warnings())
 
+    @unittest.skipUnless(keys.slotted(), 'Action slots require Blender 4.4 or later')
+    def test_missing_or_replaced_bake_slot_needs_rebinding(self):
+        for owner, role in ((self.obj, keys.ARM), (self.root, keys.GUITAR)):
+            strip = keys.bake_strips(owner)[role][1]
+            original = strip.action_slot
+            other = keys.Channels(strip.action, owner)
+            keys.write(other.new('location', 0, 'Other'), [1, 8], [1, 1])
+            for slot in (None, other.slot):
+                strip.action_slot = slot
+                self.assertIn('slot', self.warnings())
+            strip.action_slot = original
+            self.assertEqual(baker.status(self.settings), [])
+
 
 class PrepInputsTest(BakeTest):
     build_rig = staticmethod(rigs.mmd)
@@ -176,6 +191,27 @@ class PrepInputsTest(BakeTest):
         self.assertEqual(baker.status(self.settings), [])
         bpy.ops.gtr.remove_prep()
         self.assertTrue(any('bake again' in text for _, text in baker.status(self.settings)))
+
+    @unittest.skipUnless(keys.slotted(), 'Action slots require Blender 4.4 or later')
+    def test_prep_slot_change_and_legacy_input_records(self):
+        strip = keys.bake_strips(self.obj)[keys.PREP][1]
+        original = strip.action_slot
+        original.name_display = 'Renamed'
+        self.assertEqual(baker.status(self.settings), [])
+        other = keys.Channels(strip.action, self.obj)
+        keys.write(other.new('location', 0, 'Other'), [1, 12], [2, 2])
+        strip.action_slot = other.slot
+        self.assertTrue(any('GuitarPrep layer changed' in text for _, text in baker.status(self.settings)))
+        strip.action_slot = original
+        self.assertEqual(baker.status(self.settings), [])
+        for owner, role in ((self.obj, keys.ARM), (self.root, keys.GUITAR)):
+            action = keys.bake_strips(owner)[role][1].action
+            record = json.loads(action[layer_inputs.INPUTS_PROP])
+            record.pop('slots')
+            action[layer_inputs.INPUTS_PROP] = json.dumps(record)
+        self.assertEqual(baker.status(self.settings), [])
+        self.settings.mount_t[0] += 0.1
+        self.assertTrue(any('mount changed' in text for _, text in baker.status(self.settings)))
 
     def test_prep_timebase_and_output_settings(self):
         fps = self.scene.render.fps

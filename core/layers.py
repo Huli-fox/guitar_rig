@@ -54,29 +54,65 @@ def checked_tracks(owner, roles, error_type=ValueError):
     return selected
 
 
+def reject_lift(owner, track, error_type):
+    raise error_type(msg(
+        '{owner}: moving NLA track "{track}" would lose strip edits. Add an empty track below the '
+        'bottom layer first.', owner=owner.name, track=track.name))
+
+
 def check_placement(owner, selected, lift_roles, error_type):
-    """Adding below the bottom track requires recreating the tracks above the new layer."""
+    """Return the insertion anchor and any tracks to lift, without crossing user animation."""
     data = owner.animation_data if owner is not None else None
     if data is None:
-        return
-    for track in data.nla_tracks:
+        return None, []
+    if not data.use_nla:
+        raise error_type(msg('{owner}: NLA is disabled. Enable NLA evaluation before sampling.', owner=owner.name))
+    tracks = list(data.nla_tracks)
+    roles = dict(selected)
+    lower, upper = 0, len(tracks)
+    previous, manual, above = [], [], []
+    for index, track in enumerate(tracks):
         if track.is_solo:
             raise error_type(msg('{owner}: turn off solo on NLA track "{track}" before sampling.',
                                  owner=owner.name, track=track.name))
-    moving = [track for track, role in selected if role in lift_roles]
-    if not moving or moving[0] != data.nla_tracks[0]:
-        return
-    for track in moving:
+        role = roles.get(track)
+        if role in lift_roles:
+            upper = min(upper, index)
+            above.append(track)
+        elif role is not None:
+            previous.append(index)
+        else:
+            if any(is_ours(clip.action) and clip.action[TAG] == PREP for clip in track.strips):
+                lower = index + 1
+            if any(not is_ours(clip.action) for clip in track.strips):
+                manual.append(index)
+    if lower > upper:
+        raise error_type(msg('{owner}: move all GuitarPrep tracks below GuitarRefine before baking.',
+                             owner=owner.name))
+    if previous:
+        position = min(upper, max(lower, previous[0] + 1))
+        for index in manual:
+            if any((index < old) != (index < position) for old in previous):
+                raise error_type(msg('{owner}: replacing the layer would change the order of NLA track "{track}". '
+                                     'Keep the tracks being replaced together and retry.',
+                                     owner=owner.name, track=tracks[index].name))
+    elif above:
+        position = upper
+    else:
+        position = lower or len(tracks)
+    if position:
+        return tracks[position - 1], []
+    if not above:
+        return None, []
+    for track in above:
         if any(strip.fcurves or strip.modifiers or strip.use_animated_time or strip.use_animated_influence
                for strip in track.strips):
-            raise error_type(msg(
-                '{owner}: moving NLA track "{track}" would lose strip edits. Add an empty track below the '
-                'bottom layer first.', owner=owner.name, track=track.name))
-    selected_tracks = [track for track, _ in selected]
-    if any(track.strips and track not in selected_tracks for track in data.nla_tracks):
+            reject_lift(owner, track, error_type)
+    if manual:
         raise error_type(msg(
             '{owner}: moving "{track}" would change the order of your NLA layers. Add an empty track below '
-            'the bottom layer first.', owner=owner.name, track=moving[0].name))
+            'the bottom layer first.', owner=owner.name, track=above[0].name))
+    return None, above
 
 
 def pushed_source(data, track_name, action_name):

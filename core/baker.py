@@ -393,7 +393,7 @@ class BakeJob(Job):
             guitar_action = keys.new_action(f"{root.name}_GuitarBake", keys.GUITAR, batch)
             guitar_channels = keys.Channels(guitar_action, root)
             self._key_guitar(obj, root, self.guitar_space, guitar_channels, frames, interpolation)
-            layer_inputs.record_bake(arm_action, guitar_action, self.inputs)
+            layer_inputs.record_bake(arm_channels, guitar_channels, self.inputs)
 
             self.temp.unmute()
             keys.record_static(batch, obj, self.arm_static)
@@ -558,10 +558,21 @@ def status(settings):
     """Live warnings for the current pair of Bake layers, independent of the last operation report."""
     arm = keys.bake_strips(settings.armature).get(keys.ARM)
     guitar = keys.bake_strips(settings.guitar_root).get(keys.GUITAR)
-    return layer_inputs.bake_status(settings, arm[1].action if arm else None, guitar[1].action if guitar else None)
+    return layer_inputs.bake_status(settings, arm[1] if arm else None, guitar[1] if guitar else None)
 
 
 # Smooth --------------------------------------------------------------------------------------------------------
+
+def _post_slot(strip, *, sample):
+    """Validate the write destination before the job takes over the scene."""
+    slot = getattr(strip, 'action_slot', None)
+    if keys.slotted() and not keys.bound_curves(strip.action, slot):
+        raise BakeError(msg('The bake has no usable Action slot. Restore its slot or bake again.'))
+    if sample and (strip.use_reverse or strip.use_animated_time or strip.repeat != 1 or strip.scale != 1
+                   or strip.frame_start != strip.action_frame_start or strip.frame_end > strip.action_frame_end):
+        raise BakeError(msg('The arm bake was retimed. Restore its original timing or bake again before sampling.'))
+    return slot
+
 
 def _post_targets(settings):
     """Identify the current Bake clips without keeping removable NLA wrappers across sampling."""
@@ -570,8 +581,11 @@ def _post_targets(settings):
         found = keys.bake_strips(owner).get(role)
         if found is not None:
             track, strip = found
+            data = owner.animation_data
+            solo = tuple(item.as_pointer() for item in data.nla_tracks if item.is_solo)
             targets[role] = (owner.session_uid, track.as_pointer(), strip.as_pointer(), strip.action.session_uid,
-                             getattr(strip, 'action_slot_handle', None), strip.frame_start, strip.frame_end)
+                             data.use_nla, solo, track.mute, keys.strip_playback(strip),
+                             bool(keys.bound_curves(strip.action, getattr(strip, 'action_slot', None))))
     return targets
 
 
@@ -591,14 +605,14 @@ def _euler_order(owner, data_path):
     return mode if mode in bake.EULER_ORDERS else 'XYZ'
 
 
-def smooth_action(action, owner, cutoff, fps, reference=None, *, batch):
-    """Low-pass every F-curve of `action`, a bake of `owner`, at `cutoff` Hz (filters.filtfilt); rotations as
+def smooth_action(action, owner, cutoff, fps, reference=None, *, batch, slot):
+    """Low-pass the bound F-curves of `action`, a bake of `owner`, at `cutoff` Hz (filters.filtfilt); rotations as
     quaternions. Curves need evenly spaced keys. With `reference`, a function (data path, mode, frames) -> the
     channel values (n, k) the FK pose has there, or None, only the correction is smoothed: the baked rotation
     relative to the FK one (q_fk⁻¹ q_baked), and other channels' difference from FK. Returns (smoothed curves,
     skipped curves)."""
     groups = {}
-    for fcurve in keys.fcurves(action):
+    for fcurve in keys.bound_curves(action, slot):
         groups.setdefault(fcurve.data_path, {})[fcurve.array_index] = fcurve
     smoothed = skipped = 0
     for path, curves in groups.items():
@@ -651,19 +665,20 @@ class SmoothJob(Job):
         scene = context.scene
         settings = scene.gtr
         self.found = {}
+        self.correction = settings.smooth_mode == 'CORRECTION'
         for owner, role in ((settings.armature, keys.ARM), (settings.guitar_root, keys.GUITAR)):
             found = keys.bake_strips(owner).get(role) if owner is not None else None
             if found is not None:
-                self.found[role] = (owner, found[1].action)
+                check_tweak((owner,), BakeError)
+                slot = _post_slot(found[1], sample=self.correction and role == keys.ARM)
+                self.found[role] = (owner, found[1].action, slot)
         if not self.found:
             raise BakeError(msg("There is no bake to smooth."))
-        check_tweak((owner for owner, _ in self.found.values()), BakeError)
-        self.targets = _post_targets(settings)
         self.frames, self.basis, self.temp = [], {}, None
-        if settings.smooth_mode == 'CORRECTION' and keys.ARM in self.found:
-            obj, action = self.found[keys.ARM]
+        if self.correction and keys.ARM in self.found:
+            obj, action, slot = self.found[keys.ARM]
             names, frames = set(), set()
-            for fcurve in keys.fcurves(action):
+            for fcurve in keys.bound_curves(action, slot):
                 match = _BONE_PATH.match(fcurve.data_path)
                 if match and obj.pose.bones.get(match.group(1)) is not None:
                     names.add(match.group(1))
@@ -672,6 +687,7 @@ class SmoothJob(Job):
             self.basis = {name: np.empty((len(self.frames), 4, 4)) for name in names}
             end_preview(settings, rig)
             self.temp = Temp(context, (obj,), keys.ROLES, settings.bake_hide_meshes)
+        self.targets = _post_targets(settings)
         self.index = 0
 
     def step(self, context):
@@ -706,7 +722,7 @@ class SmoothJob(Job):
 
     def finish(self, context):
         _check_post_targets(context.scene.gtr, self.targets)
-        check_tweak((owner for owner, _ in self.found.values()), BakeError)
+        check_tweak((owner for owner, _, _ in self.found.values()), BakeError)
         if self.temp is not None:
             self.temp.unmute()
         scene = context.scene
@@ -726,11 +742,11 @@ class SmoothJob(Job):
         for role, cutoff in ((keys.ARM, settings.smooth_cutoff_arms), (keys.GUITAR, settings.smooth_cutoff_guitar)):
             if role not in self.found:
                 continue
-            owner, action = self.found[role]
+            owner, action, slot = self.found[role]
             arm = role == keys.ARM
-            correction = arm and settings.smooth_mode == 'CORRECTION'
+            correction = arm and self.correction
             smoothed, skipped = smooth_action(action, owner, cutoff, fps, self._reference if correction else None,
-                                               batch=batch)
+                                               batch=batch, slot=slot)
             if not filters.can_filter(cutoff, fps):
                 text = msg(
                     'The arm cutoff, {cutoff:g} Hz, is above what {fps:g} frames/s can show: nothing changed' if arm
@@ -749,7 +765,7 @@ class SmoothJob(Job):
                 text += msg('. Skipped curves whose keys are not one per frame: {skipped}', skipped=skipped)
             lines.append(text + ".")
         messages = [('INFO', text) for text in lines]
-        if keys.ARM in self.found and settings.smooth_mode == 'KEYS' and keys.has_prep(self.found[keys.ARM][0]):
+        if keys.ARM in self.found and not self.correction and keys.has_prep(self.found[keys.ARM][0]):
             messages.append(('WARNING', msg("Smoothing the arm keys also smooths away the prep's quick motion: use Smooth "
                                         "Correction to keep it.")))
         messages.append(('INFO', msg("Re-clamp restores the contacts that smoothing loosened.")))
@@ -776,8 +792,7 @@ class ReclampJob(Job):
             raise BakeError(msg("Bake first: the character has no GuitarBake strip."))
         check_tweak((obj,), BakeError)
         strip = found[1]
-        self.targets = _post_targets(settings)
-        self.action, self.slot = strip.action, getattr(strip, "action_slot", None)
+        self.action, self.slot = strip.action, _post_slot(strip, sample=True)
         self.setup = solver.prepare(context, rig)
         self.paths = {side: chain_path(obj, rig.chains[side]) for side in SIDES}
         self.frames = list(range(math.ceil(strip.frame_start - 1e-6), math.floor(strip.frame_end + 1e-6) + 1))
@@ -790,6 +805,7 @@ class ReclampJob(Job):
         self.index = 0
         end_preview(settings, rig)
         self.temp = Temp(context, (obj,), (keys.REFINE,), settings.bake_hide_meshes)
+        self.targets = _post_targets(settings)
 
     def step(self, context):
         i, frame = self.index, self.frames[self.index]

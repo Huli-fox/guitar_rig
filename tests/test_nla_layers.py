@@ -75,6 +75,30 @@ class LayerTest(BakeTest):
             clip = layer.strips[0]
             self.assertEqual((clip.use_auto_blend, clip.blend_in, clip.blend_out), (False, 2.0, 3.0))
 
+    def test_lifting_multiple_refines_keeps_scene_trim_independent_of_action_range(self):
+        bpy.ops.gtr.bake()
+        tracks = self.root.animation_data.nla_tracks
+        tracks.remove(tracks['GuitarBake'])
+        action = tracks[0].strips[0].action.copy()
+        channels = keys.Channels(action, self.root)
+        keys.write(channels.new('location', 0, 'Correction'), [1, 12], [0.9, 0.9])
+        strip = tracks.new().strips.new('Trimmed', 1, action)
+        if channels.slot is not None:
+            strip.action_slot = channels.slot
+        strip.blend_type, strip.extrapolation = 'COMBINE', 'NOTHING'
+        strip.frame_end = 5
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        moved = tracks[2].strips[0]
+        self.assertEqual(moved.action, action)
+        self.assertEqual((moved.frame_end, moved.action_frame_end), (5, 12))
+        for frame, correction in ((4, 0.9), (7, 0.0)):
+            moved.mute = False
+            self.scene.frame_set(frame)
+            position = self.root.location.x
+            moved.mute = True
+            self.scene.frame_set(frame)
+            self.assertAlmostEqual(position - self.root.location.x, correction, places=5)
+
     def test_solo_is_rejected_before_sampling_and_rechecked_before_writing(self):
         bpy.ops.gtr.bake()
         arm = keys.bake_strips(self.obj)[keys.ARM][0]
@@ -104,6 +128,101 @@ class LayerTest(BakeTest):
         bpy.ops.gtr.remove_bake()
         self.assertEqual(data.action, source)
         self.assertAlmostEqual(data.action_influence, 0.4)
+
+    def test_rebake_keeps_manual_correction_between_bake_and_refine(self):
+        bpy.ops.gtr.bake()
+        tracks = self.root.animation_data.nla_tracks
+        bake, refine = tracks
+        manual = tracks.new(prev=bake)
+        manual.name = 'My correction'
+        clip = manual_strip(self.root, manual)
+        clip.frame_start_ui = 1
+        self.scene.frame_set(4)
+        correction = self.root.location.x
+        self.assertAlmostEqual(correction, 0.01 + 0.01 * 3 / 7)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        self.assertEqual(list(tracks)[1:], [manual, refine])
+        self.assertEqual(tracks[0].strips[0].action[keys.TAG], keys.GUITAR)
+        self.assertEqual(manual.strips[0], clip)
+        self.scene.frame_set(4)
+        self.assertAlmostEqual(self.root.location.x, correction)
+
+    def test_reprep_preserves_manual_track_above_prep(self):
+        bpy.ops.gtr.apply_prep()
+        bpy.ops.gtr.bake()
+        tracks = self.obj.animation_data.nla_tracks
+        source, prep, bake, refine = tracks
+        manual = tracks.new(prev=prep)
+        manual_strip(self.obj, manual)
+        self.assertEqual(bpy.ops.gtr.apply_prep(), {'FINISHED'})
+        self.assertEqual(list(tracks), [source, keys.bake_strips(self.obj)[keys.PREP][0], manual, bake, refine])
+
+    def test_bake_above_all_prep_tracks_and_repair_old_interleaving(self):
+        bpy.ops.gtr.apply_prep()
+        tracks = self.obj.animation_data.nla_tracks
+        first, strip = keys.bake_strips(self.obj)[keys.PREP]
+        second = tracks.new(prev=first)
+        second.strips.new('Second prep', 1, strip.action)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        bake, refine = (keys.bake_strips(self.obj)[role][0] for role in (keys.ARM, keys.REFINE))
+        self.assertEqual(list(tracks)[1:], [first, second, bake, refine])
+        self.assertIn('Played back within', self.settings.bake_report)
+        third = tracks.new(prev=bake)
+        third.strips.new('Third prep', 1, strip.action)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        self.assertEqual(list(tracks)[1:], [first, second, third, keys.bake_strips(self.obj)[keys.ARM][0], refine])
+        self.assertIn('Played back within', self.settings.bake_report)
+        self.assertEqual(baker.status(self.settings), [])
+
+    def test_rebake_refuses_to_merge_tracks_across_manual_animation(self):
+        bpy.ops.gtr.bake()
+        tracks = self.root.animation_data.nla_tracks
+        bake, strip = keys.bake_strips(self.root)[keys.GUITAR]
+        manual = tracks.new(prev=bake)
+        manual_strip(self.root, manual)
+        tracks.new(prev=manual).strips.new('More guitar', 1, strip.action)
+        before = stack(self.obj), stack(self.root), set(bpy.data.actions)
+        with self.assertRaisesRegex(baker.BakeError, 'GTR_ROOT.*order'):
+            baker.BakeJob(bpy.context, self.rig).run(bpy.context)
+        self.assertEqual((stack(self.obj), stack(self.root), set(bpy.data.actions)), before)
+
+    def test_prep_above_refine_blocks_bake_before_ending_preview(self):
+        bpy.ops.gtr.apply_prep()
+        bpy.ops.gtr.bake()
+        action = keys.bake_strips(self.obj)[keys.PREP][1].action
+        self.obj.animation_data.nla_tracks.new().strips.new('Out of order', 1, action)
+        preview = solver.solve(bpy.context, self.rig)
+        before = stack(self.obj), stack(self.root), set(bpy.data.actions)
+        with self.assertRaisesRegex(baker.BakeError, 'GuitarPrep.*GuitarRefine'):
+            baker.BakeJob(bpy.context, self.rig).run(bpy.context)
+        self.assertIs(solver.shown_result(self.scene), preview)
+        self.assertEqual((stack(self.obj), stack(self.root), set(bpy.data.actions)), before)
+        bpy.ops.gtr.clear_solve()
+
+    def test_disabled_nla_blocks_sampling_and_is_rechecked_at_write_time(self):
+        bpy.ops.gtr.apply_prep()
+        bpy.ops.gtr.bake()
+        self.scene.frame_set(3, subframe=0.25)
+        before = stack(self.obj), stack(self.root), set(bpy.data.actions), self.settings.prep.serial
+        for owner, job_type in ((self.obj, prepjob.PrepJob), (self.obj, baker.BakeJob), (self.root, baker.BakeJob)):
+            data = owner.animation_data
+            for during_sampling in (False, True):
+                with self.subTest(owner=owner.name, job=job_type.__name__, during_sampling=during_sampling):
+                    if during_sampling:
+                        job = job_type(bpy.context, self.rig)
+                        job.step(bpy.context)
+                    data.use_nla = False
+                    try:
+                        with self.assertRaisesRegex(ValueError, 'NLA is disabled'):
+                            if not during_sampling:
+                                job = job_type(bpy.context, self.rig)
+                            job.run(bpy.context)
+                        self.assertFalse(data.use_nla)
+                        self.assertEqual((self.scene.frame_current, self.scene.frame_subframe), (3, 0.25))
+                        self.assertEqual((stack(self.obj), stack(self.root), set(bpy.data.actions),
+                                          self.settings.prep.serial), before)
+                    finally:
+                        data.use_nla = True
 
     def test_remove_bake_does_not_promote_source_above_user_animation(self):
         self.obj.location.x = 2.0

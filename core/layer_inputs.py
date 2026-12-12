@@ -53,12 +53,12 @@ def _character(settings):
             [(tip.side, tip.finger, tip.bone, list(tip.tip_local)) for tip in cal.fingertips]]
 
 
-def _prep_strips(obj, frames):
+def _prep_strips(strips):
     return [(strip.action.get(keys.PREP_SERIAL_PROP, 0), strip.frame_start, strip.frame_end,
              strip.action_frame_start, strip.action_frame_end, strip.scale, strip.repeat, strip.use_reverse,
              strip.blend_type, strip.extrapolation, strip.blend_in, strip.blend_out,
              strip.use_animated_influence, strip.use_animated_time)
-            for strip in keys.playing_preps(obj, frames)]
+            for strip in strips]
 
 
 def prep_coverage(settings):
@@ -130,9 +130,11 @@ def bake_snapshot(settings, setup=None):
     scale = setup.scale if setup is not None else mount.root_scale(root)
     schedule = setup.schedule if setup is not None else modes.Schedule(settings)
     magnets = [item for item in settings.magnets if item.enabled]
+    prep = list(keys.playing_preps(settings.armature, frame_range(scene)))
     return {
         'version': VERSION,
-        'prep': _prep_strips(settings.armature, frame_range(scene)),
+        'prep': _prep_strips(prep),
+        'slots': {'prep': [strip.action_slot_handle for strip in prep]} if keys.slotted() else {},
         'character': _character(settings),
         'timing': [frame_range(scene), scene_fps(scene), settings.guitar_space, settings.bake_interpolation],
         'mount': [settings.mount_source != 'NONE', list(settings.mount_t), list(settings.mount_q)],
@@ -146,10 +148,13 @@ def bake_snapshot(settings, setup=None):
     }
 
 
-def record_bake(arm_action, guitar_action, snapshot):
-    record = json.dumps(dict(snapshot, pair=uuid.uuid4().hex), separators=(',', ':'))
-    for action in (arm_action, guitar_action):
-        action[INPUTS_PROP] = record
+def record_bake(arm_channels, guitar_channels, snapshot):
+    slots = dict(snapshot['slots'])
+    if keys.slotted():
+        slots['bake'] = [arm_channels.slot.handle, guitar_channels.slot.handle]
+    record = json.dumps(dict(snapshot, pair=uuid.uuid4().hex, slots=slots), separators=(',', ':'))
+    for channels in (arm_channels, guitar_channels):
+        channels.action[INPUTS_PROP] = record
 
 
 def _same(before, now, tolerance):
@@ -181,12 +186,13 @@ def prep_warning(settings, arm_action):
     return [('WARNING', msg('The bake was made from a prep that has been removed: bake again.'))]
 
 
-def bake_status(settings, arm_action, guitar_action):
-    if arm_action is None and guitar_action is None:
+def bake_status(settings, arm_strip, guitar_strip):
+    if arm_strip is None and guitar_strip is None:
         return []
-    if arm_action is None or guitar_action is None:
+    if arm_strip is None or guitar_strip is None:
         return [('WARNING', msg('The arm or guitar bake is missing: bake again.'))]
-    arm, guitar = (action.get(INPUTS_PROP) for action in (arm_action, guitar_action))
+    strips = (arm_strip, guitar_strip)
+    arm, guitar = (strip.action.get(INPUTS_PROP) for strip in strips)
     if arm != guitar:
         return [('WARNING', msg('The arm and guitar keys come from different bakes: bake again.'))]
     try:
@@ -194,8 +200,14 @@ def bake_status(settings, arm_action, guitar_action):
     except ValueError:
         recorded = None
     if not isinstance(recorded, dict) or recorded.get('version') != VERSION or not recorded.get('pair'):
-        return prep_coverage(settings) + prep_warning(settings, arm_action) + [
+        return prep_coverage(settings) + prep_warning(settings, arm_strip.action) + [
             ('INFO', msg('This bake has no compatible input record. Bake again to track changes.'))]
+    slots = recorded.get('slots')
+    if not isinstance(slots, dict):
+        slots = {}
+    if keys.slotted() and (any(not keys.bound_curves(strip.action, strip.action_slot) for strip in strips)
+                           or ('bake' in slots and slots['bake'] != [strip.action_slot_handle for strip in strips])):
+        return [('WARNING', msg('The bake Action slot is missing or changed. Restore the slot or bake again.'))]
     try:
         current = bake_snapshot(settings)
     except (ValueError, ZeroDivisionError):
@@ -210,5 +222,7 @@ def bake_status(settings, arm_action, guitar_action):
         'magnets': msg('The magnets changed: bake again.'),
         'geometry': msg('The guitar scale or landmarks changed: bake again.'),
     }
+    prep_slot_changed = 'prep' in slots and slots['prep'] != current['slots'].get('prep')
     return prep_coverage(settings) + [('WARNING', text) for key, text in reasons.items()
-                                      if not _same(recorded.get(key), current[key], 1e-5 if key == 'geometry' else 1e-6)]
+                                      if (key == 'prep' and prep_slot_changed)
+                                      or not _same(recorded.get(key), current[key], 1e-5 if key == 'geometry' else 1e-6)]
