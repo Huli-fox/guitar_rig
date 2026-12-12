@@ -1,5 +1,6 @@
 """Fault injection at real Blender write boundaries, including a failed second owner."""
 
+import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -166,6 +167,26 @@ class BakeRollbackTest(BakeTest):
         old.strips.remove(old.strips[1])
         self.assert_restored(before)
 
+    def test_bottom_refine_getting_influence_keys_during_verification_survives(self):
+        bpy.ops.gtr.bake()
+        tracks = self.root.animation_data.nla_tracks
+        tracks.remove(tracks['GuitarBake'])
+        original = tracks[0].strips[0]
+        before = self.snapshot()
+        job = baker.BakeJob(bpy.context, self.rig)
+        verify = job._verify
+
+        def edit(context):
+            original.use_animated_influence = True
+            original.influence = 0.7
+            original.keyframe_insert('influence', frame=5)
+            return verify(context)
+
+        with patch.object(job, '_verify', edit), self.assertRaisesRegex(baker.BakeError, 'GuitarRefine.*changed'):
+            job.run(bpy.context)
+        self.assert_restored(before)
+        self.assertAlmostEqual(original.fcurves[0].evaluate(5), 0.7)
+
     def test_first_bake_report_failure_removes_diagnostics_and_restores_unkeyed_pose(self):
         before = self.snapshot()
         root = np.array(self.root.matrix_world)
@@ -215,6 +236,74 @@ class BakeRollbackTest(BakeTest):
             with self.assertRaisesRegex(RuntimeError, 'format failed'):
                 baker.remove_bake(bpy.context, self.rig)
         self.assert_restored(before)
+
+    def test_remove_bake_keeps_refine_keyed_during_final_frame_change(self):
+        bpy.ops.gtr.bake()
+        strip = keys.bake_strips(self.obj)[keys.REFINE][1]
+        action = strip.action
+        before = self.snapshot()
+
+        def edit(scene, *args):
+            if keys.fcurves(action):
+                return
+            channels = keys.Channels(action, self.obj)
+            keys.write(channels.new('location', 0, 'Correction'), [1, 8], [0.12, 0.25])
+            if channels.slot is not None:
+                strip.action_slot = channels.slot
+
+        bpy.app.handlers.frame_change_pre.append(edit)
+        try:
+            with self.assertRaisesRegex(baker.BakeError, 'GuitarRefine.*changed'):
+                baker.remove_bake(bpy.context, self.rig)
+        finally:
+            bpy.app.handlers.frame_change_pre.remove(edit)
+        self.assert_restored(before)
+        self.assertAlmostEqual(keys.fcurves(action)[0].evaluate(8), 0.25)
+        bpy.ops.gtr.remove_bake()
+        self.assertTrue(action.use_fake_user)
+
+    def test_post_processing_rejects_replaced_bake_before_editing_any_action(self):
+        plain(self.settings)
+        bpy.ops.gtr.bake()
+        self.settings.smooth_mode = 'CORRECTION'
+        self.settings.collider_enabled = True
+        self.settings.collider_radius_m = 0.9
+        self.settings.collider_top_m, self.settings.collider_bottom_m = 0.6, -0.6
+        for operation, owner, role in ((baker.SmoothJob, self.root, keys.GUITAR),
+                                       (baker.SmoothJob, self.obj, keys.ARM),
+                                       (baker.ReclampJob, self.obj, keys.ARM)):
+            with self.subTest(operation=operation.__name__, role=role):
+                track, strip = keys.bake_strips(owner)[role]
+                original = strip.action
+                original.use_fake_user = True
+                replacement = original.copy()
+                before = curves(original)
+                report = self.settings.bake_report
+                job = operation(bpy.context, self.rig)
+                job.step(bpy.context)
+                strip.action = replacement
+                if keys.slotted():
+                    strip.action_slot = replacement.slots[0]
+                with self.assertRaisesRegex(baker.BakeError, 'changed'):
+                    job.run(bpy.context)
+                self.assertEqual(curves(original), before)
+                self.assertEqual(curves(replacement), before)
+                self.assertEqual(self.settings.bake_report, report)
+                self.assertEqual(strip.action, replacement)
+                self.assertFalse(track.mute)
+
+    @unittest.skipUnless(keys.slotted(), 'Action slots require Blender 4.4 or later')
+    def test_reclamp_rejects_a_changed_slot_on_the_same_action(self):
+        bpy.ops.gtr.bake()
+        strip = keys.bake_strips(self.obj)[keys.ARM][1]
+        action = strip.action
+        second = action.slots.new(id_type=self.obj.id_type, name='Other take')
+        job = baker.ReclampJob(bpy.context, self.rig)
+        job.step(bpy.context)
+        strip.action_slot = second
+        with self.assertRaisesRegex(baker.BakeError, 'changed'):
+            job.run(bpy.context)
+        self.assertEqual(strip.action_slot, second)
 
     def test_smooth_guitar_failure_restores_original_keys_and_handles(self):
         bpy.ops.gtr.bake()

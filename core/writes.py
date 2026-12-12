@@ -7,11 +7,19 @@ import bpy
 import numpy as np
 
 from ..i18n import msg
+from . import keys
 
 
 def _clips(track):
-    return [(s.as_pointer(), s.action.session_uid if s.action else None, s.frame_start, s.frame_end)
-            for s in track.strips]
+    clips = []
+    for strip in track.strips:
+        action = strip.action
+        refine = action is not None and action.get(keys.TAG) == keys.REFINE
+        clips.append((strip.as_pointer(), action.session_uid if action else None, strip.frame_start,
+                      strip.frame_end, strip.use_animated_time, strip.use_animated_influence, len(strip.modifiers),
+                      tuple(len(curve.keyframe_points) for curve in strip.fcurves),
+                      tuple(len(curve.keyframe_points) for curve in keys.fcurves(action)) if refine else None))
+    return clips
 
 
 def _restore_curve(curve, count, fields):
@@ -57,6 +65,7 @@ class LayerWrite:
         self.undo = ExitStack()
         self.created = {}
         self.strips = {}
+        self.moved_strips = []
         self.retired = []
         self.removed_objects = []
         self.obsolete = set()
@@ -89,6 +98,8 @@ class LayerWrite:
         for action in self.obsolete:
             if action.users == 0:
                 bpy.data.actions.remove(action)
+        for strip, name in self.moved_strips:
+            strip.name = name
         for action, name in self.created.items():
             action.name = name
             if action in self.strips:

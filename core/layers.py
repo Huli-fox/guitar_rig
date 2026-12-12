@@ -54,13 +54,42 @@ def checked_tracks(owner, roles, error_type=ValueError):
     return selected
 
 
+def check_placement(owner, selected, lift_roles, error_type):
+    """Adding below the bottom track requires recreating the tracks above the new layer."""
+    data = owner.animation_data if owner is not None else None
+    if data is None:
+        return
+    for track in data.nla_tracks:
+        if track.is_solo:
+            raise error_type(msg('{owner}: turn off solo on NLA track "{track}" before sampling.',
+                                 owner=owner.name, track=track.name))
+    moving = [track for track, role in selected if role in lift_roles]
+    if not moving or moving[0] != data.nla_tracks[0]:
+        return
+    for track in moving:
+        if any(strip.fcurves or strip.modifiers or strip.use_animated_time or strip.use_animated_influence
+               for strip in track.strips):
+            raise error_type(msg(
+                '{owner}: moving NLA track "{track}" would lose strip edits. Add an empty track below the '
+                'bottom layer first.', owner=owner.name, track=track.name))
+    selected_tracks = [track for track, _ in selected]
+    if any(track.strips and track not in selected_tracks for track in data.nla_tracks):
+        raise error_type(msg(
+            '{owner}: moving "{track}" would change the order of your NLA layers. Add an empty track below '
+            'the bottom layer first.', owner=owner.name, track=moving[0].name))
+
+
 def pushed_source(data, track_name, action_name):
     """Only take a uniquely identifiable source clip back out of the NLA, without losing strip edits."""
-    matches = [track for track in data.nla_tracks if track.name == track_name and any(
+    tracks = list(data.nla_tracks)
+    matches = [track for track in tracks if track.name == track_name and any(
         strip.action is not None and strip.action.name == action_name for strip in track.strips)]
     if len(matches) != 1 or len(matches[0].strips) != 1 or data.action is not None:
         return None
     track = matches[0]
+    for higher in tracks[tracks.index(track) + 1:]:
+        if not higher.mute and any(not clip.mute for clip in higher.strips):
+            return None
     strip = track.strips[0]
     if (track.mute or track.is_solo or strip.mute or strip.use_reverse or strip.use_animated_time
             or strip.blend_in or strip.blend_out or strip.modifiers or strip.repeat != 1 or strip.scale != 1):

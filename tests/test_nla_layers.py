@@ -5,7 +5,7 @@ import unittest
 import bpy
 
 import rigs
-from guitar_rig.core import keys, prepjob, solver
+from guitar_rig.core import baker, keys, prepjob, solver
 from guitar_rig.core.baker import ROOT_PARENT_PROP
 from test_baker import BakeTest, animate
 from test_guitar import reset_scene
@@ -32,6 +32,125 @@ class LayerTest(BakeTest):
         frames = range(1, 13)
         animate(self.obj, self.root, frames=frames)
         perform(self.obj, frames=frames, elbow=0.0)
+
+    def test_bottom_refine_animation_is_not_lost_on_rebake(self):
+        bpy.ops.gtr.bake()
+        tracks = self.root.animation_data.nla_tracks
+        tracks.remove(tracks['GuitarBake'])
+        strip = tracks[0].strips[0]
+        strip.use_animated_influence = True
+        for frame, influence in ((1, 0.2), (6, 0.8)):
+            strip.influence = influence
+            strip.keyframe_insert('influence', frame=frame)
+        curve = strip.fcurves[0]
+        points = [point.co[:] for point in curve.keyframe_points]
+        preview = solver.solve(bpy.context, self.rig)
+        before = stack(self.obj), stack(self.root), set(bpy.data.actions)
+        with self.assertRaisesRegex(baker.BakeError, 'GuitarRefine.*below'):
+            baker.BakeJob(bpy.context, self.rig).run(bpy.context)
+        self.assertIs(solver.shown_result(self.scene), preview)
+        self.assertEqual((stack(self.obj), stack(self.root), set(bpy.data.actions)), before)
+        self.assertEqual([point.co[:] for point in curve.keyframe_points], points)
+        bpy.ops.gtr.clear_solve()
+
+    def test_plain_bottom_refine_keeps_its_strip_name_and_action(self):
+        bpy.ops.gtr.bake()
+        tracks = self.root.animation_data.nla_tracks
+        tracks.remove(tracks['GuitarBake'])
+        strip = tracks[0].strips[0]
+        strip.name = 'My guitar corrections'
+        action = strip.action
+        second = action.copy()
+        tracks.new().strips.new('Later corrections', 1, second)
+        for layer in tracks:
+            clip = layer.strips[0]
+            clip.use_auto_blend = False
+            clip.blend_in, clip.blend_out = 2.0, 3.0
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        self.assertEqual(tracks[0].strips[0].action[keys.TAG], keys.GUITAR)
+        self.assertEqual(tracks[1].strips[0].name, 'My guitar corrections')
+        self.assertEqual(tracks[1].strips[0].action, action)
+        self.assertEqual(tracks[2].strips[0].action, second)
+        for layer in list(tracks)[1:]:
+            clip = layer.strips[0]
+            self.assertEqual((clip.use_auto_blend, clip.blend_in, clip.blend_out), (False, 2.0, 3.0))
+
+    def test_solo_is_rejected_before_sampling_and_rechecked_before_writing(self):
+        bpy.ops.gtr.bake()
+        arm = keys.bake_strips(self.obj)[keys.ARM][0]
+        arm.is_solo = True
+        before = stack(self.obj), stack(self.root), set(bpy.data.actions)
+        for job in (baker.BakeJob, prepjob.PrepJob):
+            with self.subTest(job=job.__name__), self.assertRaisesRegex(ValueError, 'solo'):
+                job(bpy.context, self.rig)
+        self.assertTrue(arm.is_solo)
+        arm.is_solo = False
+        job = baker.BakeJob(bpy.context, self.rig)
+        job.step(bpy.context)
+        guitar = keys.bake_strips(self.root)[keys.GUITAR][0]
+        guitar.is_solo = True
+        with self.assertRaisesRegex(baker.BakeError, 'solo'):
+            job.run(bpy.context)
+        self.assertTrue(guitar.is_solo)
+        self.assertEqual((stack(self.obj), stack(self.root), set(bpy.data.actions)), before)
+
+    def test_source_influence_survives_evaluation_and_removal(self):
+        data = self.obj.animation_data
+        source = data.action
+        data.action_influence = 0.4
+        bpy.ops.gtr.bake()
+        self.scene.frame_set(4)
+        self.assertAlmostEqual(data.nla_tracks[0].strips[0].influence, 0.4)
+        bpy.ops.gtr.remove_bake()
+        self.assertEqual(data.action, source)
+        self.assertAlmostEqual(data.action_influence, 0.4)
+
+    def test_remove_bake_does_not_promote_source_above_user_animation(self):
+        self.obj.location.x = 2.0
+        for frame in (1, 12):
+            self.obj.keyframe_insert('location', frame=frame)
+        bpy.ops.gtr.bake()
+        data = self.obj.animation_data
+        source = data.nla_tracks[0]
+        manual = data.nla_tracks.new(prev=source)
+        edit = manual_strip(self.obj, manual)
+        edit.frame_start_ui = 1.0
+        self.scene.frame_set(4)
+        before = self.obj.location.x
+        self.assertLess(before, 0.1)
+        bpy.ops.gtr.remove_bake()
+        self.scene.frame_set(4)
+        self.assertIsNone(data.action)
+        self.assertEqual(list(data.nla_tracks), [source, manual])
+        self.assertAlmostEqual(self.obj.location.x, before)
+
+    def test_lifting_refine_cannot_change_the_order_of_a_manual_layer(self):
+        bpy.ops.gtr.bake()
+        tracks = self.root.animation_data.nla_tracks
+        tracks.remove(tracks['GuitarBake'])
+        manual_strip(self.root, tracks.new())
+        before = stack(self.root)
+        with self.assertRaisesRegex(baker.BakeError, 'order.*below'):
+            baker.BakeJob(bpy.context, self.rig).run(bpy.context)
+        self.assertEqual(stack(self.root), before)
+        self.assertEqual(bpy.ops.gtr.remove_bake(), {'FINISHED'})
+        self.assertEqual(stack(self.root), before[1:])
+
+    def test_apply_prep_rechecks_the_whole_stack_it_would_lift(self):
+        bpy.ops.gtr.bake()
+        tracks = self.obj.animation_data.nla_tracks
+        tracks.remove(tracks[0])
+        self.assertEqual(tracks[0].strips[0].action[keys.TAG], keys.ARM)
+        job = prepjob.PrepJob(bpy.context, self.rig)
+        job.step(bpy.context)
+        strip = tracks['GuitarRefine'].strips[0]
+        strip.use_animated_time = True
+        actions = set(bpy.data.actions)
+        with self.assertRaisesRegex(prepjob.PrepError, 'GuitarRefine.*below'):
+            job.run(bpy.context)
+        self.assertEqual(set(bpy.data.actions), actions)
+        self.assertTrue(strip.use_animated_time)
+        self.assertFalse(any(track.mute for track in tracks))
 
     def test_reapply_and_remove_prep_reject_manual_keys_before_ending_preview(self):
         bpy.ops.gtr.apply_prep()
@@ -175,10 +294,13 @@ class SourceTrackTest(unittest.TestCase):
         self.assertEqual(stack(self.obj), before)
         self.assertIsNone(self.data.action)
 
-    def test_same_track_name_with_a_different_action_does_not_block_restore(self):
+    def test_same_track_name_below_source_with_a_different_action_does_not_block_restore(self):
+        keys.restore_pushed(self.obj)
         manual = self.data.nla_tracks.new()
-        manual.name = self.source.name
+        manual.name = self.action.name
         edit = manual_strip(self.obj, manual).action
+        self.source = keys.push_down(self.obj)
+        self.assertEqual(self.source.name, manual.name)
         self.assertEqual(keys.restore_pushed(self.obj), self.action)
         self.assertEqual(list(self.data.nla_tracks), [manual])
         self.assertEqual(manual.strips[0].action, edit)

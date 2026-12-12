@@ -48,7 +48,7 @@ import numpy as np
 from mathutils import Euler, Matrix, Quaternion, Vector
 
 from ..i18n import join, mark, msg
-from . import bake, calibrate, diagnostics, filters, keys, magnets, modes, prep, solver
+from . import bake, calibrate, diagnostics, filters, keys, layer_inputs, magnets, modes, prep, solver
 from .bake import ROTATION_TOLERANCE
 from .bonemap import SIDES
 from .hand import SIDE_NAMES
@@ -286,13 +286,18 @@ class BakeJob(Job):
         self.start, self.end = frame_range(scene)
         if self.end < self.start:
             raise BakeError(msg("The frame range is empty."))
-        check_layers((obj, settings.guitar_root), keys.ROLES, BakeError)
+        check_layers((obj, settings.guitar_root), keys.ROLES, BakeError, lift_roles=(keys.REFINE,))
         self.setup = setup = solver.prepare(context, rig)
         self.messages = list(setup.messages) + root_messages(setup.root)
         self.paths = {side: chain_path(obj, rig.chains[side]) for side in SIDES}
         self.messages += chain_messages(rig, self.paths)
-        self.prep_serial = keys.prep_serial(obj, playing=True)
-        if keys.has_prep(obj) and not self.prep_serial:
+        self.inputs = layer_inputs.bake_snapshot(settings, setup)
+        self.prep_serial = keys.prep_serial(obj, playing=True, frames=(self.start, self.end))
+        self.interpolation = settings.bake_interpolation
+        self.guitar_space = settings.guitar_space
+        coverage = layer_inputs.prep_coverage(settings)
+        self.messages.extend(coverage)
+        if keys.has_prep(obj) and not self.inputs['prep'] and not coverage:
             self.messages.append(('WARNING', msg("The GuitarPrep layer is muted (Show Original): the bake read the mocap "
                                              "without the prep.")))
         self.chest = obj.gtr_char.bone_map.chest
@@ -375,9 +380,9 @@ class BakeJob(Job):
     def finish(self, context):
         settings = context.scene.gtr
         obj, root = self.rig.armature, self.setup.root
-        check_layers((obj, root), keys.ROLES, BakeError)
+        check_layers((obj, root), keys.ROLES, BakeError, lift_roles=(keys.REFINE,))
         frames = np.array(self.frames, dtype=np.float64)
-        interpolation = settings.bake_interpolation
+        interpolation = self.interpolation
         self.rig.set_active(False)
 
         with LayerWrite(context.scene, BakeError) as batch:
@@ -387,13 +392,14 @@ class BakeJob(Job):
             keyed = self._key_arms(obj, arm_channels, frames, interpolation)
             guitar_action = keys.new_action(f"{root.name}_GuitarBake", keys.GUITAR, batch)
             guitar_channels = keys.Channels(guitar_action, root)
-            self._key_guitar(obj, root, settings.guitar_space, guitar_channels, frames, interpolation)
+            self._key_guitar(obj, root, self.guitar_space, guitar_channels, frames, interpolation)
+            layer_inputs.record_bake(arm_action, guitar_action, self.inputs)
 
             self.temp.unmute()
             keys.record_static(batch, obj, self.arm_static)
             keys.record_static(batch, root, self.root_static)
             _remember_parent(root, batch)
-            set_root_parent(root, obj if settings.guitar_space == 'CHEST' else None, self.chest)
+            set_root_parent(root, obj if self.guitar_space == 'CHEST' else None, self.chest)
             for owner, role, action, channels in ((obj, keys.ARM, arm_action, arm_channels),
                                                   (root, keys.GUITAR, guitar_action, guitar_channels)):
                 keys.place_bake(owner, role, action, channels.slot, self.start, (self.start, self.end), batch)
@@ -548,7 +554,31 @@ def has_bake(settings):
                for owner in bake_owners(settings))
 
 
+def status(settings):
+    """Live warnings for the current pair of Bake layers, independent of the last operation report."""
+    arm = keys.bake_strips(settings.armature).get(keys.ARM)
+    guitar = keys.bake_strips(settings.guitar_root).get(keys.GUITAR)
+    return layer_inputs.bake_status(settings, arm[1].action if arm else None, guitar[1].action if guitar else None)
+
+
 # Smooth --------------------------------------------------------------------------------------------------------
+
+def _post_targets(settings):
+    """Identify the current Bake clips without keeping removable NLA wrappers across sampling."""
+    targets = {}
+    for role, owner in ((keys.ARM, settings.armature), (keys.GUITAR, settings.guitar_root)):
+        found = keys.bake_strips(owner).get(role)
+        if found is not None:
+            track, strip = found
+            targets[role] = (owner.session_uid, track.as_pointer(), strip.as_pointer(), strip.action.session_uid,
+                             getattr(strip, 'action_slot_handle', None), strip.frame_start, strip.frame_end)
+    return targets
+
+
+def _check_post_targets(settings, expected):
+    if _post_targets(settings) != expected:
+        raise BakeError(msg('The bake layers changed during sampling. Check the NLA strips and retry.'))
+
 
 def _euler_order(owner, data_path):
     """The rotation mode of the struct of `owner` that `data_path` animates, if it is an Euler order."""
@@ -628,6 +658,7 @@ class SmoothJob(Job):
         if not self.found:
             raise BakeError(msg("There is no bake to smooth."))
         check_tweak((owner for owner, _ in self.found.values()), BakeError)
+        self.targets = _post_targets(settings)
         self.frames, self.basis, self.temp = [], {}, None
         if settings.smooth_mode == 'CORRECTION' and keys.ARM in self.found:
             obj, action = self.found[keys.ARM]
@@ -653,6 +684,7 @@ class SmoothJob(Job):
 
     def cancel(self, context):
         if self.temp is not None:
+            self.temp.unmute(replaced_role=keys.ARM)
             self.temp.restore()
 
     def _reference(self, path, mode, frames):
@@ -673,6 +705,7 @@ class SmoothJob(Job):
         return bake.rotation_channels(rot, mode) if mode is not None else None
 
     def finish(self, context):
+        _check_post_targets(context.scene.gtr, self.targets)
         check_tweak((owner for owner, _ in self.found.values()), BakeError)
         if self.temp is not None:
             self.temp.unmute()
@@ -743,6 +776,7 @@ class ReclampJob(Job):
             raise BakeError(msg("Bake first: the character has no GuitarBake strip."))
         check_tweak((obj,), BakeError)
         strip = found[1]
+        self.targets = _post_targets(settings)
         self.action, self.slot = strip.action, getattr(strip, "action_slot", None)
         self.setup = solver.prepare(context, rig)
         self.paths = {side: chain_path(obj, rig.chains[side]) for side in SIDES}
@@ -813,6 +847,7 @@ class ReclampJob(Job):
     def finish(self, context):
         settings = context.scene.gtr
         obj = self.rig.armature
+        _check_post_targets(settings, self.targets)
         check_tweak((obj,), BakeError)
         with LayerWrite() as batch:
             self._write(obj, settings.bake_interpolation, batch)

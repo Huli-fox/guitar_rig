@@ -7,7 +7,7 @@ import bpy
 from mathutils import Quaternion, Vector
 
 from ..i18n import CONTEXT, iface, mark, msg, wrap
-from ..core import bonemap, calibrate, diagnostics, guitar_frame, keys, landmarks, magnets, modes, prepjob, solver
+from ..core import baker, bonemap, calibrate, diagnostics, guitar_frame, keys, landmarks, magnets, modes, prepjob, solver
 from ..core.bonemap import SIDES
 from ..ops import prep as prep_ops
 from ..rig import build
@@ -657,6 +657,7 @@ class GTR_PT_bake(_SubPanel, bpy.types.Panel):
         row.scale_y = 1.4
         row.operator("gtr.bake", icon='REC')
         row.operator("gtr.remove_bake", text="", icon='TRASH', text_ctxt=CONTEXT)
+        draw_messages(layout, context, baker.status(settings))
 
         header, body = layout.panel("GTR_post", default_closed=False)
         header.label(text="After the Bake", text_ctxt=CONTEXT)

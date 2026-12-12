@@ -26,11 +26,13 @@ def check_tweak(owners, error_type=JobError):
             raise error_type(msg('{name} is in NLA tweak mode: leave it in the NLA editor first.', name=owner.name))
 
 
-def check_layers(owners, roles, error_type=JobError):
+def check_layers(owners, roles, error_type=JobError, *, lift_roles=()):
     """Check every affected owner before changing the first one or ending a preview."""
     for owner in owners:
         check_tweak((owner,), error_type)
-        layers.checked_tracks(owner, roles, error_type)
+        selected = layers.checked_tracks(owner, roles, error_type)
+        if lift_roles:
+            layers.check_placement(owner, selected, lift_roles, error_type)
 
 
 def end_preview(settings, rig):
@@ -58,8 +60,8 @@ class Temp:
                     obj.hide_viewport = True
                     self.hidden.append(obj)
 
-    def unmute(self):
-        keys.unmute(self.muted)
+    def unmute(self, *, replaced_role=None):
+        keys.unmute(self.muted, replaced_role=replaced_role)
         self.muted = []
 
     def restore(self):

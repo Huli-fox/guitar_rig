@@ -28,11 +28,12 @@ the calibrated fingertips used by the magnets.
 import math
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 
-from ..i18n import mark, msg
-from . import bake, bonemap, calibrate, hand, keys, prep
+from ..i18n import msg
+from . import bake, bonemap, calibrate, hand, keys, layer_inputs, prep
 from .bonemap import SIDES
 from .hand import FRET_FINGERS, FRET_SIDE, PICK_SIDE, PICK_TIPS, SIDE_NAMES
 from .jobs import Job, JobError, Temp, check_layers, end_preview, format_frames, frame_range, scene_fps
@@ -189,21 +190,14 @@ def status(settings):
         if any(name not in stored or abs(float(stored[name]) - float(value)) > 1e-6
                for name, value in current.items()):
             messages.append(('INFO', msg("The settings changed since the prep was applied: Apply Prep again.")))
-        first, last = action.get(RANGE_PROP, (0, -1))
-        start, end = frame_range(settings.id_data)
-        if start < first or end > last:
-            messages.append(('WARNING', msg(
-                'The prep covers frames {first}-{last} only, and the bake range is {start}-{end}: Apply Prep '
-                'again.',
-                first=first, last=last, start=start, end=end)))
+        context = action.get(layer_inputs.INPUTS_PROP)
+        if context is not None and context != layer_inputs.prep_context(settings):
+            messages.append(('INFO', msg('The frame rate, interpolation or arm mapping changed: Apply Prep again.')))
+        messages.extend(layer_inputs.prep_coverage(settings))
         if is_muted(obj):
             messages.append(('INFO', msg("Showing the original mocap: the GuitarPrep layer is muted.")))
     found = keys.bake_strips(obj).get(keys.ARM) if obj is not None else None
-    if found is not None and int(found[1].action.get(keys.PREP_SERIAL_PROP, 0)) != keys.prep_serial(obj):
-        text = (mark('The bake was made before this prep: bake again.') if action is not None else
-                mark('The bake was made from a prep that has been removed: bake again.'))
-        messages.append(('WARNING', text))
-    return messages
+    return messages + layer_inputs.prep_warning(settings, found[1].action if found else None)
 
 
 # Apply ---------------------------------------------------------------------------------------------------------
@@ -255,12 +249,12 @@ class PrepJob(Job):
             raise PrepError(msg("Pick the character first."))
         if calibrate.load(obj.gtr_char.calibration) is None:
             raise PrepError(msg("Calibrate the character first."))
-        options = settings.prep
+        self.options = options = SimpleNamespace(**snapshot(settings.prep))
         self.strengths = Strengths.of(options)
         if self.strengths.neutral(options.roll_to_twist):
             raise PrepError(msg(
                 'Every tool is off (Intensity 0, or each strength neutral): there is nothing to apply.'))
-        check_layers((obj,), keys.ALL_ROLES, PrepError)
+        check_layers((obj,), keys.ALL_ROLES, PrepError, lift_roles=keys.ROLES)
         self.obj = obj
         self.bones = found = find_bones(obj)
         self.messages = list(found.messages)
@@ -268,6 +262,8 @@ class PrepJob(Job):
         if self.end < self.start:
             raise PrepError(msg("The frame range is empty."))
         self.fps = scene_fps(scene)
+        self.inputs = layer_inputs.prep_context(settings)
+        self.interpolation = settings.bake_interpolation
         margin = int(round(CONTEXT_S * self.fps))
         first = min(self.start, max(scene.frame_start, self.start - margin))
         last = max(self.end, min(scene.frame_end, self.end + margin))
@@ -306,7 +302,7 @@ class PrepJob(Job):
     def finish(self, context):
         scene = context.scene
         settings = scene.gtr
-        options = settings.prep
+        options = self.options
         obj = self.obj
         found = self.bones
         strengths = self.strengths
@@ -360,7 +356,7 @@ class PrepJob(Job):
             if keys.has_bake(obj):
                 lines.append(('WARNING', msg("The bake still holds the arms solved from the mocap before this prep: "
                                              "bake again.")))
-            batch.set(options, 'report', calibrate.format_messages(lines))
+            batch.set(settings.prep, 'report', calibrate.format_messages(lines))
             self.temp.restore()
         return lines
 
@@ -453,9 +449,9 @@ class PrepJob(Job):
         """Key the GuitarPrep action and put it into the NLA."""
         settings = context.scene.gtr
         obj = self.obj
-        check_layers((obj,), keys.ALL_ROLES, PrepError)
+        check_layers((obj,), keys.ALL_ROLES, PrepError, lift_roles=keys.ROLES)
         frames = np.arange(self.start, self.end + 1, dtype=np.float64)
-        interpolation = settings.bake_interpolation
+        interpolation = self.interpolation
         action = keys.new_action(f"{obj.name}_GuitarPrep", keys.PREP, batch)
         channels = keys.Channels(action, obj)
         for name in bake.parent_first(obj.data.bones, set(rotations) | set(locations)):
@@ -468,7 +464,8 @@ class PrepJob(Job):
                 write_channels(channels, pbone.path_from_id("location"), locations[name], frames, name, interpolation)
         batch.set(settings.prep, 'serial', settings.prep.serial + 1)
         action[keys.PREP_SERIAL_PROP] = settings.prep.serial
-        action[SETTINGS_PROP] = snapshot(settings.prep)
+        action[SETTINGS_PROP] = vars(self.options)
+        action[layer_inputs.INPUTS_PROP] = self.inputs
         action[RANGE_PROP] = [self.start, self.end]
         keys.record_static(batch, obj, keys.static_values(obj, set(rotations) | set(locations)))
         self.temp.unmute()

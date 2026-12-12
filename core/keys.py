@@ -219,12 +219,43 @@ def has_prep(owner):
 PREP_SERIAL_PROP = "gtr_prep_serial"    # on a prep action: its serial; on a bake action: the prep it was baked from
 
 
-def prep_serial(owner, playing=False):
-    """The serial of the owner's prep action, 0 if there is none (or, with `playing`, if its track is muted)."""
-    found = bake_strips(owner).get(PREP) if owner is not None else None
-    if found is None or (playing and found[0].mute):
-        return 0
-    return int(found[1].action.get(PREP_SERIAL_PROP, 0))
+def prep_spans(owner):
+    """Enabled Prep clips and the integer scene frames they can supply, including NLA holds."""
+    data = owner.animation_data if owner is not None else None
+    if data is None or not data.use_nla:
+        return
+    solo = any(track.is_solo for track in data.nla_tracks)
+    for track in data.nla_tracks:
+        if track.mute or (solo and not track.is_solo):
+            continue
+        strips = list(track.strips)
+        for index, strip in enumerate(strips):
+            if strip.mute or strip.action is None or strip.action.get(TAG) != PREP:
+                continue
+            first = math.ceil(strip.frame_start)
+            last = math.floor(strip.frame_end)
+            if index == 0 and strip.extrapolation == 'HOLD':
+                first = -math.inf
+            if strip.extrapolation != 'NOTHING':
+                last = math.ceil(strips[index + 1].frame_start) - 1 if index + 1 < len(strips) else math.inf
+            yield strip, first, last
+
+
+def playing_preps(owner, frames=None):
+    """Prep clips in evaluation order, optionally restricted to the requested bake range."""
+    for strip, first, last in prep_spans(owner):
+        if frames is None or max(first, frames[0]) <= min(last, frames[1]):
+            yield strip
+
+
+def prep_serial(owner, playing=False, frames=None):
+    """The prep serial, or 0 if absent or excluded from playback when `playing` is requested."""
+    if playing:
+        strip = next(playing_preps(owner, frames), None)
+    else:
+        found = bake_strips(owner).get(PREP)
+        strip = found[1] if found else None
+    return int(strip.action.get(PREP_SERIAL_PROP, 0)) if strip else 0
 
 
 def _mute_tracks(owners, roles):
@@ -247,7 +278,7 @@ def _mute_tracks(owners, roles):
 
 
 def _mute_identity(owner, track, strip, was_muted):
-    return owner, track.as_pointer(), strip.as_pointer(), strip.action.session_uid, was_muted
+    return owner, track.as_pointer(), strip.as_pointer(), strip.action.session_uid, strip.action[TAG], was_muted
 
 
 def mute(owners, roles=ROLES):
@@ -255,9 +286,9 @@ def mute(owners, roles=ROLES):
     return [_mute_identity(*entry) for entry in _mute_tracks(owners, roles)]
 
 
-def _live_mutes(saved):
+def _live_mutes(saved, replaced_role=None):
     """Reacquire the track: Blender can reuse both track and strip addresses after deletion."""
-    for owner, track_id, strip_id, action_uid, value in saved:
+    for owner, track_id, strip_id, action_uid, role, value in saved:
         try:
             data = owner.animation_data
         except ReferenceError:
@@ -268,13 +299,15 @@ def _live_mutes(saved):
         if track is None:
             continue
         for strip in track.strips:
-            if strip.as_pointer() == strip_id and strip.action is not None and strip.action.session_uid == action_uid:
+            if strip.as_pointer() != strip_id or strip.action is None:
+                continue
+            if strip.action.session_uid == action_uid or role == replaced_role == strip.action.get(TAG):
                 yield owner, track, strip, value
-                break
+            break
 
 
-def unmute(saved):
-    for _, track, _, value in _live_mutes(saved):
+def unmute(saved, *, replaced_role=None):
+    for _, track, _, value in _live_mutes(saved, replaced_role):
         track.mute = value
 
 
@@ -373,8 +406,8 @@ def push_down(owner, after=None, batch=None):
     strip.blend_type = blend
     strip.extrapolation = extrapolation
     if influence < 1.0:
-        strip.use_animated_influence = True
         strip.influence = influence
+        strip.use_animated_influence = True
     data.action = None
     if batch is not None:
         batch.remember(owner, SOURCE_PROP)
@@ -421,7 +454,7 @@ def _track_below(data, track):
 
 
 STRIP_PROPS = ("action_frame_start", "action_frame_end", "scale", "repeat", "blend_type", "extrapolation",
-               "blend_in", "blend_out", "use_auto_blend", "use_reverse", "use_sync_length", "use_animated_influence",
+               "use_auto_blend", "use_reverse", "use_sync_length", "use_animated_influence",
                "influence", "mute")
 
 
@@ -436,6 +469,9 @@ def _move_to_top(data, track, batch):
         for prop in STRIP_PROPS:
             setattr(copy, prop, getattr(strip, prop))
         copy.frame_start_ui = strip.frame_start
+        if not strip.use_auto_blend:
+            copy.blend_in, copy.blend_out = strip.blend_in, strip.blend_out
+        batch.moved_strips.append((copy, strip.name))
     top.name = track.name
     batch.retire(data, track, keep_actions=True)
     return top
@@ -444,6 +480,17 @@ def _move_to_top(data, track, batch):
 def replaceable_bake_tracks(owner, error_type=ValueError):
     """Bake replaces Bake tracks and may move the bottom Refine track above them."""
     return [track for track, role in checked_tracks(owner, ROLES, error_type) if role in BAKED]
+
+
+def _layer_strip(track, role, action, start, slot=None):
+    """New generated keys replace their channels; only hand corrections combine with the lower layers."""
+    track.name = TRACK_NAMES[role]
+    strip = track.strips.new(action.name, math.floor(start), action)
+    if slot is not None:
+        strip.action_slot = slot
+    strip.blend_type = 'COMBINE' if role == REFINE else 'REPLACE'
+    strip.extrapolation = 'NOTHING'
+    return strip
 
 
 def place_bake(owner, role, action, slot, start, refine_range, batch):
@@ -467,23 +514,16 @@ def place_bake(owner, role, action, slot, start, refine_range, batch):
     track = batch.track(data, pushed if pushed is not None else below)
     for old in old_tracks:
         batch.retire(data, old)
-    track.name = TRACK_NAMES[role]
-    strip = track.strips.new(action.name, int(math.floor(start)), action)
-    if slot is not None:
-        strip.action_slot = slot
-    strip.blend_type = 'REPLACE'
-    strip.extrapolation = 'NOTHING'
+    strip = _layer_strip(track, role, action, start, slot)
     if lift:
-        _move_to_top(data, refine[0], batch)
+        for other, roles in _our_tracks(owner):
+            if REFINE in roles:
+                _move_to_top(data, other, batch)
     if refine is None:
         empty = new_action(f"{owner.name}_GuitarRefine", REFINE, batch)
         empty.use_frame_range = True
         empty.frame_start, empty.frame_end = refine_range
-        refine_track = batch.track(data)
-        refine_track.name = TRACK_NAMES[REFINE]
-        refine_strip = refine_track.strips.new(empty.name, int(math.floor(refine_range[0])), empty)
-        refine_strip.blend_type = 'COMBINE'
-        refine_strip.extrapolation = 'NOTHING'
+        _layer_strip(batch.track(data), REFINE, empty, refine_range[0])
     data.use_nla = True
     batch.strips[action] = strip
 
@@ -500,12 +540,7 @@ def place_prep(owner, action, slot, start, batch):
     for old, role in layers:
         if role == PREP:
             batch.retire(data, old)
-    track.name = TRACK_NAMES[PREP]
-    strip = track.strips.new(action.name, int(math.floor(start)), action)
-    if slot is not None:
-        strip.action_slot = slot
-    strip.blend_type = 'REPLACE'
-    strip.extrapolation = 'NOTHING'
+    strip = _layer_strip(track, PREP, action, start, slot)
     if lift:
         for other in ours:
             _move_to_top(data, other, batch)
