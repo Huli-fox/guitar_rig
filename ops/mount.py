@@ -6,7 +6,7 @@ from mathutils import Quaternion
 
 from ..i18n import CONTEXT, msg, report as rpt, tip
 from ..core import calibrate, mount, wrist
-from ..core.solver import FRET_SIDE
+from ..core.hand import FRET_SIDE
 from .common import calibration_stale, tag_redraw
 
 

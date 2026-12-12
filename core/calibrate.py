@@ -25,6 +25,7 @@ from mathutils import Quaternion, Vector
 from ..i18n import msg
 from . import bonemap
 from .bonemap import SIDES
+from .hand import Fingertip, fingertip_local, resolve as resolve_hand
 from .mathx import frame_quaternion
 
 # SAO reference measurements (auto_scale_property in SA_system_emulation.min.js), MMD units / 11 = metres.
@@ -33,22 +34,11 @@ REF_PALM_LEN = 0.9020481908808872 / 11.0    # |leftHand - leftMiddleProximal|
 REF_SPINE_LEN = 4.97462 / 11.0              # height of the neck above leftUpperLeg
 
 HEIGHT_RANGE = (0.5, 2.5)                   # metres; outside it the units are probably wrong
-TAIL_RATIO_RANGE = (0.25, 2.5)              # distal bone length / intermediate segment for a usable tail
-TAIL_MAX_ANGLE = math.radians(60.0)         # maximum bend between the distal bone and the finger
 FLIP = Quaternion((0.0, 1.0, 0.0), math.pi)  # half turn about the character's up axis
 
 
 class CalibrationError(ValueError):
     """The bone map is incomplete or the rest pose is degenerate."""
-
-
-@dataclass
-class Fingertip:
-    side: str           # 'L' or 'R'
-    finger: str         # 'index', 'middle' or 'ring'
-    bone: str           # distal bone
-    tip_local: Vector   # the tip in the distal bone's rest space (armature units)
-    source: str         # 'TAIL' or 'ESTIMATE'
 
 
 @dataclass
@@ -126,30 +116,6 @@ def axis_rot_from(rest_dir, side, ref_angle=0.0):
     return reference.rotation_difference(rest_dir.normalized())
 
 
-def fingertip_local(distal, intermediate=None):
-    """(tip in the distal bone's rest space, source).
-
-    The distal bone's tail is used unless it looks unreliable (much shorter or longer than the intermediate
-    segment, or bent away from the finger). Then the tip is SAO's estimate: the distal head plus half the
-    intermediate segment, continued along the finger.
-    """
-    head, tail = distal.head_local, distal.tail_local
-    tip, source = tail, 'TAIL'
-    if intermediate is not None:
-        segment = head - intermediate.head_local
-        direction = tail - head
-        if segment.length > 1e-9:
-            ratio = direction.length / segment.length
-            bent = direction.angle(segment, math.pi) > TAIL_MAX_ANGLE
-            if bent or not TAIL_RATIO_RANGE[0] <= ratio <= TAIL_RATIO_RANGE[1]:
-                tip, source = head + 0.5 * segment, 'ESTIMATE'
-    return distal.matrix_local.inverted() @ tip, source
-
-
-def _first(*items):
-    return next((item for item in items if item is not None), None)
-
-
 def compute(arm_obj, mapping, *, flip=False, ref_angle=0.0, metres_per_bu=1.0):
     """Calibrate the armature object `arm_obj` with the bone map `mapping` ({slot key: bone name}).
 
@@ -180,7 +146,8 @@ def compute(arm_obj, mapping, *, flip=False, ref_angle=0.0, metres_per_bu=1.0):
     bone("chest")
     upper_arm = {side: bone(f"upper_arm_{side}") for side in SIDES}
     forearm = {side: bone(f"forearm_{side}") for side in SIDES}
-    hand = {side: bone(f"hand_{side}") for side in SIDES}
+    wrists = {side: bone(f"hand_{side}") for side in SIDES}
+    hands = {side: resolve_hand(bones, mapping, side) for side in SIDES}
 
     char_frame = character_frame(hips.head_local, head.head_local,
                                  upper_arm['L'].head_local, upper_arm['R'].head_local)
@@ -192,8 +159,9 @@ def compute(arm_obj, mapping, *, flip=False, ref_angle=0.0, metres_per_bu=1.0):
     # Sign check: in T- and A-poses the index finger sits in front of the ring finger.
     votes = []
     for side in SIDES:
-        index = _first(bone(f"index_proximal_{side}", False), bone(f"index_intermediate_{side}", False))
-        ring = _first(bone(f"ring_proximal_{side}", False), bone(f"ring_intermediate_{side}", False))
+        fingers = hands[side].fingers
+        index = bones.get(fingers['INDEX'].base or '')
+        ring = bones.get(fingers['RING'].base or '')
         if index is not None and ring is not None:
             across = index.head_local - ring.head_local
             if across.length > 1e-9:
@@ -206,15 +174,15 @@ def compute(arm_obj, mapping, *, flip=False, ref_angle=0.0, metres_per_bu=1.0):
     def metres(a, b):
         return (mw @ a - mw @ b).length * metres_per_bu
 
-    arm_len = metres(upper_arm['L'].head_local, hand['L'].head_local)
+    arm_len = metres(upper_arm['L'].head_local, wrists['L'].head_local)
     chain_len = {side: metres(upper_arm[side].head_local, forearm[side].head_local)
-                 + metres(forearm[side].head_local, hand[side].head_local) for side in SIDES}
+                 + metres(forearm[side].head_local, wrists[side].head_local) for side in SIDES}
 
-    middle = bone("middle_proximal_L", False)
+    middle = bones.get(hands['L'].fingers['MIDDLE'].joints[0] or '')
     if middle is not None:
-        palm_len = metres(hand['L'].head_local, middle.head_local)
+        palm_len = metres(wrists['L'].head_local, middle.head_local)
     else:
-        palm_len = metres(hand['L'].head_local, hand['L'].tail_local)
+        palm_len = metres(wrists['L'].head_local, wrists['L'].tail_local)
         messages.append(('WARNING', msg("No left middle-finger proximal bone: the palm length is taken from the hand "
                                     "bone.")))
 
@@ -243,19 +211,14 @@ def compute(arm_obj, mapping, *, flip=False, ref_angle=0.0, metres_per_bu=1.0):
     char_inv = char_frame.inverted()
     axis_rot = {}
     for side in SIDES:
-        rest_dir = char_inv @ (hand[side].head_local - forearm[side].head_local)
+        rest_dir = char_inv @ (wrists[side].head_local - forearm[side].head_local)
         if rest_dir.length < 1e-9:
             raise CalibrationError(msg('The {side} forearm and hand start at the same place in rest pose.', side=side))
         axis_rot[side] = axis_rot_from(rest_dir, side, ref_angle)
 
     tips = []
     for side in SIDES:
-        side_tips = []
-        for finger in bonemap.FINGERS:
-            distal = bone(f"{finger}_distal_{side}", False)
-            if distal is not None:
-                tip, source = fingertip_local(distal, bone(f"{finger}_intermediate_{side}", False))
-                side_tips.append(Fingertip(side, finger, distal.name, tip, source))
+        side_tips = hands[side].magnet_tips()
         if not side_tips:
             hand_name = msg("left") if side == 'L' else msg("right")
             messages.append(('INFO', msg(

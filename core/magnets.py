@@ -31,7 +31,7 @@ passes P itself as the only fingertip, with the palm margin alone.
 
 Filters (the bake, §9) hook in where SAO filters (min.js, Tt): `tip_filter` takes the fingertip shift and
 returns it filtered; `pull_filter` takes (P, pull target, w) and returns P's move in place of w (target - P), as
-SAO's reference_point_filter does (see solver.py for the two kinds).
+SAO's reference_point_filter does (see solve/state.py for the two kinds).
 
 `clamp_out` is the re-clamp's hard contact (§9): it only ever pushes a hand out of a barrier.
 """

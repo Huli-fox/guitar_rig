@@ -2,110 +2,15 @@
 operators with a progress bar when invoked from the UI (Esc cancels and changes nothing) and to the end when called
 from a script; gtr.remove_bake. Diagnostics (§10.6): gtr.jump_worst_frame and gtr.show_diagnostics."""
 
-import time
-import traceback
-
 import bpy
 from bpy.props import EnumProperty, IntProperty
 
-from ..i18n import CONTEXT, iface, msg, report as rpt, tip
-from ..core import baker, diagnostics, keys, solver
+from ..i18n import CONTEXT, msg, report as rpt, tip
+from ..core import baker, diagnostics, keys
 from ..rig import build
 from .common import report, tag_redraw
+from .job import JobOperator as _JobOperator
 from .rig import poll_solve
-
-STEP_SECONDS = 0.1          # frames are solved for this long per timer event, between redraws
-
-
-class _JobOperator:
-    """Runs a baker.Job: to the end in execute, a slice of frames per timer event in modal."""
-
-    _job = None
-    _timer = None
-
-    def make_job(self, context, rig):
-        raise NotImplementedError
-
-    def _start(self, context):
-        try:
-            return self.make_job(context, build.find(context.scene.gtr))
-        except (baker.BakeError, solver.SolveError) as exc:
-            self.report({'ERROR'}, rpt(exc))
-            return None
-
-    def _finished(self, context, messages):
-        report(self, messages)
-        tag_redraw(context)
-        return {'FINISHED'}
-
-    def execute(self, context):
-        job = self._start(context)
-        if job is None:
-            return {'CANCELLED'}
-        try:
-            messages = job.run(context)
-        except (baker.BakeError, solver.SolveError) as exc:
-            self.report({'ERROR'}, rpt(exc))
-            return {'CANCELLED'}
-        return self._finished(context, messages)
-
-    def invoke(self, context, event):
-        job = self._start(context)
-        if job is None:
-            return {'CANCELLED'}
-        self._job = job
-        wm = context.window_manager
-        self._timer = wm.event_timer_add(0.01, window=context.window)
-        wm.progress_begin(0, 100)
-        wm.modal_handler_add(self)
-        self._status(context)
-        return {'RUNNING_MODAL'}
-
-    def modal(self, context, event):
-        job = self._job
-        if event.type == 'ESC':
-            self._end(context)
-            job.cancel(context)
-            self.report({'WARNING'}, rpt(msg(
-                '{operation} cancelled at frame {frame}: nothing was changed.',
-                operation=msg(self.bl_label), frame=job.frame)))
-            return {'CANCELLED'}
-        if event.type != 'TIMER':
-            return {'RUNNING_MODAL'}        # the scene must not change under the job
-        try:
-            deadline = time.perf_counter() + STEP_SECONDS
-            while not job.done and time.perf_counter() < deadline:
-                job.step(context)
-            if job.done:
-                self._end(context)
-                return self._finished(context, job.finish(context))
-        except Exception as exc:
-            traceback.print_exc()
-            self._end(context)
-            job.cancel(context)
-            self.report({'ERROR'}, rpt(msg(
-                '{operation} failed at frame {frame}: {error}',
-                operation=msg(self.bl_label), frame=job.frame, error=exc)))
-            return {'CANCELLED'}
-        context.window_manager.progress_update(job.progress * 100.0)
-        self._status(context)
-        return {'RUNNING_MODAL'}
-
-    def _status(self, context):
-        job = self._job
-        if context.workspace is not None:
-            context.workspace.status_text_set(iface(msg(
-                '{operation}: frame {frame} ({progress:.0%}). Esc to cancel.',
-                operation=msg(self.bl_label), frame=job.frame, progress=job.progress)))
-
-    def _end(self, context):
-        wm = context.window_manager
-        if self._timer is not None:
-            wm.event_timer_remove(self._timer)
-            self._timer = None
-        wm.progress_end()
-        if context.workspace is not None:
-            context.workspace.status_text_set(None)
 
 
 class GTR_OT_bake(_JobOperator, bpy.types.Operator):

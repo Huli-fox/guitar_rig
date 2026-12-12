@@ -30,6 +30,7 @@ from mathutils import Quaternion, Vector
 
 from ..i18n import iface, msg
 from ..core import aim, bonemap, calibrate, collider, landmarks, magnets, mount, solver
+from ..core.hand import FRET_SIDE
 
 AXIS_COLORS = ((0.95, 0.25, 0.25, 1.0), (0.35, 0.9, 0.3, 1.0), (0.3, 0.5, 1.0, 1.0))
 TIP_COLORS = {'TAIL': (1.0, 0.85, 0.2, 1.0), 'ESTIMATE': (1.0, 0.5, 0.1, 1.0)}
@@ -66,7 +67,8 @@ def aim_point(arm_obj, settings, cal, hand):
     """World position of the §5.4 aim target on the left `hand` pose bone."""
     head, frame = rest_aligned_world(arm_obj, hand, Quaternion(cal.char_frame))
     scale = aim.offset_scale(settings.autoscale_policy, cal.ratio_palm) / cal.metres_per_bu
-    return aim.target_point(head, frame, settings.aim_hand_offset, scale, Quaternion(cal.axis_rot_L))
+    axis_rot = Quaternion(getattr(cal, f"axis_rot_{FRET_SIDE}"))
+    return aim.target_point(head, frame, settings.aim_hand_offset, scale, axis_rot)
 
 
 class _Geometry:
@@ -128,7 +130,7 @@ def _character(geo, settings):
             geo.dot(obj.matrix_world @ (pbone.matrix @ Vector(tip.tip_local)),
                     TIP_COLORS.get(tip.source, TIP_COLORS['TAIL']))
 
-    hand = pose_bone("hand_L")
+    hand = pose_bone(f"hand_{FRET_SIDE}")
     if hand is not None:
         aim = aim_point(obj, settings, cal, hand)
         geo.line(obj.matrix_world @ hand.head, aim, AIM_COLOR)
@@ -240,7 +242,7 @@ def _magnets(geo, context, settings, unit):
         geo.dot(result.neck.axis_origin, AIM_COLOR)
     contact = result.neck_contact
     if contact is not None and contact.shift.length > 0.0:
-        target = result.sides[solver.FRET_SIDE].target
+        target = result.sides[FRET_SIDE].target
         geo.line(target - contact.shift, target, AIM_COLOR)
     for side, side_result in result.sides.items():
         geo.line(side_result.fk_wrist, side_result.target, WRIST_COLOR)
@@ -312,7 +314,7 @@ def build_labels(context):
                 'Chest collider: {moved:.1f} cm',
                 moved=moved), CONTACT_COLOR))
             line += 1
-        if side == solver.FRET_SIDE and result.neck_contact is not None and result.neck_contact.moved > 0.0:
+        if side == FRET_SIDE and result.neck_contact is not None and result.neck_contact.moved > 0.0:
             moved = result.neck_contact.moved * result.metres_per_bu * 100.0
             labels.append((side_result.target, line, msg(
                 'Neck contact: {moved:.1f} cm',

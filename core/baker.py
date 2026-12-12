@@ -48,28 +48,25 @@ import numpy as np
 from mathutils import Euler, Matrix, Quaternion, Vector
 
 from ..i18n import join, mark, msg
-from . import bake, calibrate, collider, diagnostics, filters, keys, magnets, modes, prep, solver
+from . import bake, calibrate, diagnostics, filters, keys, magnets, modes, prep, solver
+from .bake import ROTATION_TOLERANCE
 from .bonemap import SIDES
+from .hand import SIDE_NAMES
+from .jobs import Job, JobError, Temp, check_tweak, end_preview, format_frames, frame_range, scene_fps
+from .keys import rotation_path, write_channels
+from .solve.targets import clamp_targets
 
 ROOT_PARENT_PROP = "gtr_bake_parent"    # on GTR_ROOT: its parent before the first bake
 VERIFY_FRAMES = 5
 VERIFY_TOLERANCE_M = 5e-4       # how far the played-back bake may be from the solve (keys are 32-bit floats)
-ROTATION_TOLERANCE = 1e-6       # in rotation matrix entries: a chain bone turned less than this is not keyed
 SCALE_TOLERANCE = 1e-5          # 32-bit world matrices leave up to about 2e-6 of scale noise in a solved bone
 LOCATION_TOLERANCE_M = 1e-6
 RECLAMP_PASSES = 4
 TRANSFORM_GROUP = "Object Transforms"
 
 
-class BakeError(ValueError):
+class BakeError(JobError):
     """The scene is not ready for the bake or its post-processing."""
-
-
-frame_range = solver.frame_range
-
-
-def rotation_path(mode):
-    return {'QUATERNION': "rotation_quaternion", 'AXIS_ANGLE': "rotation_axis_angle"}.get(mode, "rotation_euler")
 
 
 def chain_path(obj, chain):
@@ -161,12 +158,6 @@ def restore_root_parent(root):
     del root[ROOT_PARENT_PROP]
 
 
-def write_channels(channels, data_path, values, frames, group, interpolation):
-    """Key `values` (frames, components) on the F-curves of `data_path`, one per component."""
-    for index in range(values.shape[1]):
-        keys.write(channels.new(data_path, index, group), frames, values[:, index], interpolation)
-
-
 def channels_near(rot, mode, reference):
     """Rotation channel values (n, k) for `mode` of the rotation matrices `rot` (n, 3, 3), each frame's values
     nearest that frame's `reference` values: the same quaternion sign, the nearest Euler solution, axis-angle with
@@ -211,81 +202,6 @@ def quaternion_matrices(q):
     return np.array([np.array(Quaternion(v).normalized().to_matrix()) for v in q])
 
 
-class Temp:
-    """What a job changes in the scene while it runs, and puts back: the frame, muted tracks, hidden meshes."""
-
-    def __init__(self, context, owners, roles, hide_meshes):
-        scene = context.scene
-        self.scene = scene
-        self.frame = (scene.frame_current, scene.frame_subframe)
-        self.muted = keys.mute(owners, roles)
-        self.hidden = []
-        if hide_meshes:
-            for obj in scene.objects:
-                if obj.type == 'MESH' and not obj.hide_viewport:
-                    obj.hide_viewport = True
-                    self.hidden.append(obj.name)
-
-    def unmute(self):
-        keys.unmute(self.muted)
-        self.muted = []
-
-    def restore(self):
-        self.unmute()
-        for name in self.hidden:
-            obj = bpy.data.objects.get(name)
-            if obj is not None:
-                obj.hide_viewport = False
-        self.hidden = []
-        self.scene.frame_set(self.frame[0], subframe=self.frame[1])
-
-
-class Job:
-    """Frames processed one `step` at a time, so that a modal operator can show progress and be cancelled;
-    `finish` writes the result and returns a report, `cancel` leaves the scene as it was."""
-
-    frames = ()
-    index = 0
-
-    @property
-    def done(self):
-        return self.index >= len(self.frames)
-
-    @property
-    def progress(self):
-        return self.index / max(len(self.frames), 1)
-
-    @property
-    def frame(self):
-        return self.frames[min(self.index, len(self.frames) - 1)] if self.frames else 0
-
-    def run(self, context):
-        """Every step, then finish. Cancels on an error."""
-        try:
-            while not self.done:
-                self.step(context)
-        except Exception:
-            self.cancel(context)
-            raise
-        return self.finish(context)
-
-    def step(self, context):
-        raise NotImplementedError
-
-    def finish(self, context):
-        raise NotImplementedError
-
-    def cancel(self, context):
-        raise NotImplementedError
-
-
-def _check_tweak(owners):
-    for owner in owners:
-        data = owner.animation_data if owner is not None else None
-        if data is not None and data.use_tweak_mode:
-            raise BakeError(msg('{name} is in NLA tweak mode: leave it in the NLA editor first.', name=owner.name))
-
-
 def _parent_names(obj, paths):
     names = set()
     for path in paths.values():
@@ -293,11 +209,6 @@ def _parent_names(obj, paths):
         if parent is not None:
             names.add(parent.name)
     return names
-
-
-def _fmt_frames(frames, limit=8):
-    text = ", ".join(str(f) for f in frames[:limit])
-    return msg("{frames} and {count} more", frames=text, count=len(frames) - limit) if len(frames) > limit else text
 
 
 # Bake ----------------------------------------------------------------------------------------------------------
@@ -348,6 +259,12 @@ class Stats:
                 self.largest, self.largest_frame = moved, frame
 
 
+def _check_bake_layers(armature, root):
+    check_tweak((armature, root), BakeError)
+    for owner in (armature, root):
+        keys.replaceable_bake_tracks(owner, BakeError)
+
+
 class BakeJob(Job):
     """Bake the frame range (see the module notes). Raises BakeError or solver.SolveError when the scene is not
     ready; from then on the scene is in the job's hands until `finish` or `cancel`."""
@@ -360,10 +277,7 @@ class BakeJob(Job):
         self.start, self.end = frame_range(scene)
         if self.end < self.start:
             raise BakeError(msg("The frame range is empty."))
-        _check_tweak((obj, settings.guitar_root))
-        settings.solve_active = False
-        rig.set_active(False)
-        keys.unmute_after_solve(obj)
+        _check_bake_layers(obj, settings.guitar_root)
         self.setup = setup = solver.prepare(context, rig)
         self.messages = list(setup.messages) + root_messages(setup.root)
         self.paths = {side: chain_path(obj, rig.chains[side]) for side in SIDES}
@@ -393,6 +307,7 @@ class BakeJob(Job):
         self.pre_chest = np.empty((len(self.prepass), 4, 4))
         self.passthrough = {}
         self.started = time.perf_counter()
+        end_preview(settings, rig)
         keys.record_static(obj, solved)
         keys.record_static(setup.root, transform=True)
         self.temp = Temp(context, (obj, setup.root), keys.ROLES, settings.bake_hide_meshes)
@@ -451,6 +366,7 @@ class BakeJob(Job):
     def finish(self, context):
         settings = context.scene.gtr
         obj, root = self.rig.armature, self.setup.root
+        _check_bake_layers(obj, root)
         frames = np.array(self.frames, dtype=np.float64)
         interpolation = settings.bake_interpolation
         self.rig.set_active(False)
@@ -583,18 +499,18 @@ class BakeJob(Job):
             lines.append(('INFO', msg(
                 'The neck aim did not settle on {unconverged_count} frames ({frames}): raise Iterations or lower '
                 'Relax.',
-                unconverged_count=len(stats.unconverged), frames=_fmt_frames(stats.unconverged))))
+                unconverged_count=len(stats.unconverged), frames=format_frames(stats.unconverged))))
         if stats.misses:
             lines.append(('WARNING', msg(
                 'The IK missed its target on {misses_count} frames ({frames}): check the arm bones for IK locks, '
                 'limits or stretch.',
-                misses_count=len(stats.misses), frames=_fmt_frames(stats.misses))))
+                misses_count=len(stats.misses), frames=format_frames(stats.misses))))
         if stats.held:
             lines.append(('WARNING', msg(
                 'The fretting hand stayed off the neck on {held_count} frames ({frames}), by up to {gap:.1f} cm '
                 '(frame {frame}): the neck aim was at Max Swing, and the reach clamp, a barrier or the chest '
                 'collider held the wrist back. Raise Max Swing, or check the mount.',
-                held_count=len(stats.held), frames=_fmt_frames(stats.held), gap=stats.held_gap * 100.0,
+                held_count=len(stats.held), frames=format_frames(stats.held), gap=stats.held_gap * 100.0,
                 frame=stats.held_frame)))
         if error > VERIFY_TOLERANCE_M:
             lines.append(('WARNING', msg(
@@ -712,14 +628,10 @@ class SmoothJob(Job):
                 self.found[role] = (owner, found[1].action)
         if not self.found:
             raise BakeError(msg("There is no bake to smooth."))
+        check_tweak((owner for owner, _ in self.found.values()), BakeError)
         self.frames, self.basis, self.temp = [], {}, None
         if settings.smooth_mode == 'CORRECTION' and keys.ARM in self.found:
             obj, action = self.found[keys.ARM]
-            _check_tweak((obj,))
-            if rig is not None:
-                rig.set_active(False)
-            settings.solve_active = False
-            keys.unmute_after_solve(obj)
             names, frames = set(), set()
             for fcurve in keys.fcurves(action):
                 match = _BONE_PATH.match(fcurve.data_path)
@@ -728,6 +640,7 @@ class SmoothJob(Job):
                     frames.update(int(round(f)) for f in keys.read(fcurve)[0])
             self.frames = sorted(frames)
             self.basis = {name: np.empty((len(self.frames), 4, 4)) for name in names}
+            end_preview(settings, rig)
             self.temp = Temp(context, (obj,), keys.ROLES, settings.bake_hide_meshes)
         self.index = 0
 
@@ -765,7 +678,7 @@ class SmoothJob(Job):
             self.temp.unmute()
         scene = context.scene
         settings = scene.gtr
-        fps = solver.scene_fps(scene)
+        fps = scene_fps(scene)
         lines = []
         for role, cutoff in ((keys.ARM, settings.smooth_cutoff_arms), (keys.GUITAR, settings.smooth_cutoff_guitar)):
             if role not in self.found:
@@ -811,20 +724,6 @@ def smooth(context):
 
 # Re-clamp ------------------------------------------------------------------------------------------------------
 
-def clamp_targets(settings, setup, pose, guitar, frame_mode=None):
-    """{side: (wrist, push)}: each FK wrist of `pose` pushed out of the chest collider and of the barriers, with
-    the distance it moved. `frame_mode`: the frame's modes.FrameMode."""
-    cal = setup.cal
-    body = collider.capsule(settings, cal, *pose.chest)
-    out = {}
-    for side, arm in pose.arms.items():
-        collide = body is not None and side in settings.collider_hands
-        tips = list(arm.tips.values()) if collide and settings.collider_fingertips else []
-        entries = solver.magnet_entries(settings, cal, side, arm, guitar, setup.shapes, frame_mode=frame_mode)
-        out[side] = solver.keep_out(settings, body if collide else None, arm.wrist, tips, entries)
-    return out
-
-
 class ReclampJob(Job):
     """Re-clamp the bake of the scene's character (see the module notes)."""
 
@@ -836,12 +735,9 @@ class ReclampJob(Job):
         found = keys.bake_strips(obj).get(keys.ARM)
         if found is None:
             raise BakeError(msg("Bake first: the character has no GuitarBake strip."))
-        _check_tweak((obj,))
+        check_tweak((obj,), BakeError)
         strip = found[1]
         self.action, self.slot = strip.action, getattr(strip, "action_slot", None)
-        settings.solve_active = False
-        rig.set_active(False)
-        keys.unmute_after_solve(obj)
         self.setup = solver.prepare(context, rig)
         self.paths = {side: chain_path(obj, rig.chains[side]) for side in SIDES}
         self.frames = list(range(math.ceil(strip.frame_start - 1e-6), math.floor(strip.frame_end + 1e-6) + 1))
@@ -852,6 +748,7 @@ class ReclampJob(Job):
         self.pushes = {side: {} for side in SIDES}      # side -> {frame index: how far the wrist was pushed}
         self.tolerance = settings.reclamp_tolerance_m / self.setup.cal.metres_per_bu
         self.index = 0
+        end_preview(settings, rig)
         self.temp = Temp(context, (obj,), (keys.REFINE,), settings.bake_hide_meshes)
 
     def step(self, context):
@@ -984,7 +881,7 @@ class ReclampJob(Job):
             'Re-clamped {frames_count} frames: the left hand on {left_count}, the right hand on {right_count}. The '
             'deepest was {depth:.1f} mm ({side} hand, frame {frame}).',
             frames_count=len(frames), left_count=counts['L'], right_count=counts['R'], depth=deepest * metres * 1000.0,
-            side=solver.SIDE_NAMES[side], frame=self.frames[index]))]
+            side=SIDE_NAMES[side], frame=self.frames[index]))]
 
 
 # Remove --------------------------------------------------------------------------------------------------------
