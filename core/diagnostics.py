@@ -22,6 +22,7 @@ import numpy as np
 
 from ..i18n import msg
 from . import keys
+from .writes import LayerWrite
 
 OBJECT_NAME = "GTR_Diagnostics"
 CHANNELS_PROP = "gtr_diag_channels"    # on the action: {property name: {"kind", "side", "barrier"}}
@@ -119,51 +120,56 @@ def action_of(obj):
     return action if action is not None and CHANNELS_PROP in action else None
 
 
-def remove(settings):
+def remove(settings, batch):
     """Remove the diagnostics empty and its action."""
     obj = find(settings)
     if obj is None:
         return
     action = action_of(obj)
-    bpy.data.objects.remove(obj)
-    if action is not None and action.users == 0:
-        bpy.data.actions.remove(action)
-    settings.diagnostics = None
+    batch.removed_objects.append(obj)
+    if action is not None:
+        batch.obsolete.add(action)
+    batch.set(settings, 'diagnostics', None)
 
 
-def write(settings, recorder, collections):
+def write(settings, recorder, collections, batch=None):
     """Key the recorded curves on the diagnostics empty (created in `collections` if needed). Returns it."""
+    if batch is None:
+        with LayerWrite() as batch:
+            return write(settings, recorder, collections, batch)
     obj = find(settings)
     if obj is None:
         obj = bpy.data.objects.new(OBJECT_NAME, None)
+        batch.undo.callback(bpy.data.objects.remove, obj)
         obj.empty_display_size = 0.01
         obj.hide_render = True
         for collection in collections:
             collection.objects.link(obj)
-        settings.diagnostics = obj
+        batch.set(settings, 'diagnostics', obj)
     old = action_of(obj)
     serial = old.get(SERIAL_PROP, 0) + 1 if old is not None else 1
-    for name in list(obj.keys()):
-        if old is not None and name in old[CHANNELS_PROP]:
-            del obj[name]
-    data = obj.animation_data or obj.animation_data_create()
-    data.action = None
-    if old is not None and old.users == 0:
-        bpy.data.actions.remove(old)
-
-    action = bpy.data.actions.new(OBJECT_NAME)
+    action = batch.action(OBJECT_NAME)
     channels = keys.Channels(action, obj)
     meta = {}
     for name, (info, values) in recorder.channels.items():
         keep = ~np.isnan(values)
         if not keep.any():
             continue
-        obj[name] = 0.0
         group = "Frame" if not info["side"] else ("Left Hand" if info["side"] == 'L' else "Right Hand")
         keys.write(channels.new(f'["{name}"]', 0, group), recorder.frames[keep], values[keep])
         meta[name] = info
     action[CHANNELS_PROP] = meta
     action[SERIAL_PROP] = serial
+    data = batch.animation(obj)
+    if old is not None:
+        batch.obsolete.add(old)
+        for name in old[CHANNELS_PROP].keys():
+            if name not in meta and name in obj:
+                batch.remember(obj, name)
+                del obj[name]
+    for name in meta:
+        batch.remember(obj, name)
+        obj[name] = 0.0
     data.action = action
     if channels.slot is not None:
         data.action_slot = channels.slot

@@ -483,11 +483,11 @@ translations = {
     ('GuitarRig', "'{name}' is mapped to both sides ({title} and its right twin)."): '',
     # core/bonemap.py:345
     ('GuitarRig', "'{name}' is used for both {first_slot} and {second_slot}."): '',
-    # core/baker.py:699
+    # core/baker.py:716
     ('GuitarRig', '. Skipped curves whose keys are not one per frame: {skipped}'): '',
-    # core/prepjob.py:517
+    # core/prepjob.py:513
     ('GuitarRig', '. Strokes snapped: {moves}'): '',
-    # core/prepjob.py:504
+    # core/prepjob.py:500
     ('GuitarRig', ". The pick point's travel: {before:.1f} → {after:.1f} cm RMS"): '',
     # ui/panels.py:483
     ('GuitarRig', 'A capsule along the chest that pushes the wrists forward out of the torso before the magnets act. Lengths are metres before the spine auto-scale.'): '',
@@ -561,13 +561,13 @@ translations = {
     ('GuitarRig', 'Bake first'): '',
     # ops/bake.py:109
     ('GuitarRig', 'Bake first: the bake records the diagnostics'): '',
-    # core/baker.py:731
+    # core/baker.py:743
     ('GuitarRig', 'Bake first: the character has no GuitarBake strip.'): '',
     # ui/panels.py:677
     ('GuitarRig', 'Bake keys the arms and the guitar into GuitarBake NLA strips; correct them on the GuitarRefine layer above.'): '',
     # ui/panels.py:692
     ('GuitarRig', "Bake to record what the solve did on each frame: the wrist corrections, each magnet's distance and weight, the neck swing."): '',
-    # core/baker.py:459
+    # core/baker.py:476
     ('GuitarRig', 'Baked frames {start}-{end} ({count} frames) in {elapsed:.1f} s ({rate:.1f} frames/s): {keyed} arm bones and the guitar.'): '',
     # core/diagnostics.py:METRICS, ops/bake.py:GTR_OT_jump_worst_frame, props.py:GTR_Settings
     ('GuitarRig', 'Barrier Depth'): '',
@@ -681,9 +681,9 @@ translations = {
     ('GuitarRig', 'Distance (m)'): '',
     # ops/magnets.py:GTR_OT_magnet_move
     ('GuitarRig', 'Down'): '',
-    # core/baker.py:126
+    # core/baker.py:127
     ('GuitarRig', 'Drivers on GTR_ROOT override its baked keys.'): '',
-    # core/baker.py:109
+    # core/baker.py:110
     ('GuitarRig', 'Drivers on {name} override its baked keys.'): '',
     # ui/panels.py:534
     ('GuitarRig', 'Each range solves its frames in its mode: the neck aim and the fretboard-edge magnet switch as with the mode buttons. Lower ranges win where they overlap. The neck aim fades over {fade_frames} frames at each change.'): '',
@@ -755,9 +755,9 @@ translations = {
     ('GuitarRig', 'Fretting wrist'): '',
     # core/mount.py:57
     ('GuitarRig', 'GTR_ROOT has a negative (mirroring) scale: use Flip X or Flip Z instead of a negative scale.'): '',
-    # core/baker.py:124
+    # core/baker.py:125
     ('GuitarRig', 'GTR_ROOT has constraints, which act on top of its baked keys.'): '',
-    # core/baker.py:120
+    # core/baker.py:121
     ('GuitarRig', 'GTR_ROOT has delta transforms: clear them (Object properties > Transform > Delta Transform) before baking.'): '',
     # ops/guitar.py:117, ops/guitar.py:527
     ('GuitarRig', 'GTR_ROOT has no meshes below it: normalise the guitar first.'): '',
@@ -841,7 +841,7 @@ translations = {
     ('GuitarRig', 'Joint Margin'): '',
     # ops/bake.py:GTR_OT_jump_worst_frame
     ('GuitarRig', 'Jump to Worst Frame'): '',
-    # core/baker.py:906
+    # core/baker.py:921
     ('GuitarRig', 'Kept the refine actions with your keys ({names}) with a fake user.'): '',
     # props.py:GTR_Settings
     ('GuitarRig', 'Keys'): '',
@@ -983,7 +983,7 @@ translations = {
     ('GuitarRig', 'Mixamo'): '',
     # props.py:GTR_RangeOverride, props.py:GTR_Settings, ui/panels.py:565
     ('GuitarRig', 'Mode'): '',
-    # core/baker.py:488
+    # core/baker.py:505
     ('GuitarRig', 'Modes: {ranges} (* range override). The filters restarted at the {changes} changes, where the neck aim fades over {fade_frames} frames.'): '',
     # ops/guitar.py:GTR_OT_load_preset, ops/guitar.py:GTR_OT_load_preset_file, props.py:GTR_Settings, ui/panels.py:334
     ('GuitarRig', 'Mount'): '',
@@ -1037,9 +1037,9 @@ translations = {
     ('GuitarRig', 'No frame has any {measure}'): '',
     # ops/bake.py:140
     ('GuitarRig', 'No frame of the bake has a {name} above 0.'): '',
-    # core/baker.py:869
+    # core/baker.py:890
     ('GuitarRig', 'No frame of {first}-{last} needed a re-clamp (tolerance {tolerance:.1f} mm).'): '',
-    # core/baker.py:871
+    # core/baker.py:892
     ('GuitarRig', 'No frames to re-clamp.'): '',
     # core/bonemap.py:259
     ('GuitarRig', "No humanoid chest bone found: the guitar will mount on '{bone}'. Check Chest (Mount), and capture the mount again if you change it."): '',
@@ -1145,9 +1145,9 @@ translations = {
     ('GuitarRig', 'Plane'): '',
     # core/landmarks.py:ROLES
     ('GuitarRig', 'Plane through the lower fretboard edge, normal +Y: the fretting hand stays above it (SAO magnet 5)'): '',
-    # core/baker.py:515
+    # core/baker.py:532
     ('GuitarRig', 'Played back within {error:.2f} mm of the solve.'): '',
-    # core/baker.py:510
+    # core/baker.py:527
     ('GuitarRig', 'Played back, the bake is {error:.1f} mm from the solve at frame {error_frame}: something acts on top of the keys (constraints, drivers, other NLA tracks above the bake).'): '',
     # presets/acoustic.json
     ('GuitarRig', "Positions are SAO's, in GLB units of the acoustic_guitar prop; placement.scale 0.088 makes 1 unit 0.008 m."): '',
@@ -1197,9 +1197,9 @@ translations = {
     ('GuitarRig', 'Re-clamp'): '',
     # props.py:GTR_Settings
     ('GuitarRig', 'Re-clamp Tolerance (m)'): '',
-    # core/baker.py:709
+    # core/baker.py:722
     ('GuitarRig', 'Re-clamp restores the contacts that smoothing loosened.'): '',
-    # core/baker.py:874
+    # core/baker.py:895
     ('GuitarRig', 'Re-clamped {frames_count} frames: the left hand on {left_count}, the right hand on {right_count}. The deepest was {depth:.1f} mm ({side} hand, frame {frame}).'): '',
     # ui/panels.py:417
     ('GuitarRig', 'Reach'): '',
@@ -1219,11 +1219,11 @@ translations = {
     ('GuitarRig', 'Remove Prep'): '',
     # ops/rig.py:GTR_OT_range_remove
     ('GuitarRig', 'Remove Range Override'): '',
-    # core/baker.py:904
+    # core/baker.py:919
     ('GuitarRig', 'Removed the bake. Actions removed: {count}.'): '',
     # ops/rig.py:92
     ('GuitarRig', 'Removed the helper rig.'): '',
-    # core/prepjob.py:573
+    # core/prepjob.py:565
     ('GuitarRig', 'Removed the prep. Actions removed: {count}.'): '',
     # ops/guitar.py:302
     ('GuitarRig', 'Removed the {label} landmark: the {name} preset does not use it.'): '',
@@ -1301,7 +1301,7 @@ translations = {
     ('GuitarRig', 'Roll and Safety'): '',
     # props.py:GTR_Prep
     ('GuitarRig', 'Roll to Twist Bone'): '',
-    # core/prepjob.py:528
+    # core/prepjob.py:524
     ('GuitarRig', 'Roll: the {side} twist bone turns {low:.0f}° to {high:.0f}° (1st to 99th percentile); the hand keeps its pose.'): '',
     # props.py:GTR_Magnet, ui/panels.py:337, ui/panels.py:372
     ('GuitarRig', 'Rotation'): '',
@@ -1351,13 +1351,13 @@ translations = {
     ('GuitarRig', 'Smallest Stroke'): '',
     # ops/bake.py:GTR_OT_smooth_bake, props.py:GTR_Settings
     ('GuitarRig', 'Smooth'): '',
-    # core/baker.py:690
-    ('GuitarRig', "Smoothed the solve's correction on {smoothed} arm curves at {cutoff:g} Hz"): '',
-    # core/baker.py:694
-    ('GuitarRig', 'Smoothed {smoothed} arm curves at {cutoff:g} Hz'): '',
-    # core/baker.py:694
-    ('GuitarRig', 'Smoothed {smoothed} guitar curves at {cutoff:g} Hz'): '',
     # core/baker.py:707
+    ('GuitarRig', "Smoothed the solve's correction on {smoothed} arm curves at {cutoff:g} Hz"): '',
+    # core/baker.py:711
+    ('GuitarRig', 'Smoothed {smoothed} arm curves at {cutoff:g} Hz'): '',
+    # core/baker.py:711
+    ('GuitarRig', 'Smoothed {smoothed} guitar curves at {cutoff:g} Hz'): '',
+    # core/baker.py:720
     ('GuitarRig', "Smoothing the arm keys also smooths away the prep's quick motion: use Smooth Correction to keep it."): '',
     # ui/panels.py:276
     ('GuitarRig', 'Snap'): '',
@@ -1403,13 +1403,13 @@ translations = {
     ('GuitarRig', 'Switch to Object Mode first'): '',
     # ops/mount.py:39, ops/prep.py:38, ops/rig.py:18
     ('GuitarRig', 'Switch to Object or Pose Mode first'): '',
-    # core/baker.py:281
+    # core/baker.py:296
     ('GuitarRig', 'The GuitarPrep layer is muted (Show Original): the bake read the mocap without the prep.'): '',
-    # core/baker.py:498
+    # core/baker.py:515
     ('GuitarRig', 'The IK missed its target on {misses_count} frames ({frames}): check the arm bones for IK locks, limits or stretch.'): '',
-    # core/baker.py:473
+    # core/baker.py:490
     ('GuitarRig', 'The Max Swing limit acted on {count} frames.'): '',
-    # core/baker.py:685
+    # core/baker.py:702
     ('GuitarRig', 'The arm cutoff, {cutoff:g} Hz, is above what {fps:g} frames/s can show: nothing changed'): '',
     # core/calibrate.py:139
     ('GuitarRig', 'The armature object has a mirroring (negative) scale; rotations may be wrong.'): '',
@@ -1427,7 +1427,7 @@ translations = {
     ('GuitarRig', 'The bake was made before this prep: bake again.'): '',
     # core/prepjob.py:204
     ('GuitarRig', 'The bake was made from a prep that has been removed: bake again.'): '',
-    # core/prepjob.py:576
+    # core/prepjob.py:568
     ('GuitarRig', 'The bake was made from a prep: bake again.'): '',
     # core/autoland.py:129
     ('GuitarRig', 'The body is short next to the neck: check the strum line.'): '',
@@ -1435,11 +1435,11 @@ translations = {
     ('GuitarRig', "The character is {height:.2f} m tall. GuitarRig works in metres: check the object scale and the scene's unit scale."): '',
     # core/mount.py:28, core/prepjob.py:104, core/solve/sampling.py:112
     ('GuitarRig', 'The chest bone is not mapped, or not in the armature.'): '',
-    # core/baker.py:469
+    # core/baker.py:486
     ('GuitarRig', 'The chest collider acted on {count} frames.'): '',
     # ui/panels.py:428
     ('GuitarRig', 'The filter acts from frame to frame when baking: Solve Frame shows a frame unfiltered.'): '',
-    # core/baker.py:273, core/prepjob.py:269
+    # core/baker.py:288, core/prepjob.py:269
     ('GuitarRig', 'The frame range is empty.'): '',
     # core/solve/results.py:112
     ('GuitarRig', 'The fretting hand is {gap:.1f} cm from the neck: the neck aim is at Max Swing ({limit:.0f}°), and the arm cannot reach further.'): '',
@@ -1447,13 +1447,13 @@ translations = {
     ('GuitarRig', 'The fretting hand is {gap:.1f} cm from the neck: the neck aim is at Max Swing ({limit:.0f}°), and the chest collider holds the wrist back.'): '',
     # core/solve/results.py:117
     ('GuitarRig', 'The fretting hand is {gap:.1f} cm from the neck: the neck aim is at Max Swing ({limit:.0f}°), and {name} holds the wrist back.'): '',
-    # core/baker.py:503
+    # core/baker.py:520
     ('GuitarRig', 'The fretting hand stayed off the neck on {held_count} frames ({frames}), by up to {gap:.1f} cm (frame {frame}): the neck aim was at Max Swing, and the reach clamp, a barrier or the chest collider held the wrist back. Raise Max Swing, or check the mount.'): '',
-    # core/baker.py:475
+    # core/baker.py:492
     ('GuitarRig', 'The fretting wrist moved to the neck for it on {count} frames, by up to {distance:.1f} cm (frame {frame}).'): '',
     # ui/panels.py:376
     ('GuitarRig', 'The fretting wrist turns Wrist Blend of the way from the mocap to this rotation on the guitar. To set it, pose the hand on the neck and capture it.'): '',
-    # core/baker.py:685
+    # core/baker.py:702
     ('GuitarRig', 'The guitar cutoff, {cutoff:g} Hz, is above what {fps:g} frames/s can show: nothing changed'): '',
     # core/autoland.py:139
     ('GuitarRig', 'The guitar frame has low confidence: check its axes first.'): '',
@@ -1471,9 +1471,9 @@ translations = {
     ('GuitarRig', 'The hips and head, or the two upper arms, are at the same place in rest pose.'): '',
     # core/calibrate.py:170
     ('GuitarRig', 'The index fingers sit behind the ring fingers relative to the detected facing (Z): left and right may be swapped in the bone map. Check the overlay, and use Flip Facing if the frame is wrong.'): '',
-    # core/prepjob.py:551
+    # core/prepjob.py:547
     ('GuitarRig', 'The joint clamp held the {side} fingers on {hit_count} frames ({frames}).'): '',
-    # core/baker.py:465
+    # core/baker.py:482
     ('GuitarRig', 'The largest wrist correction was {distance:.1f} cm (frame {frame}).'): '',
     # ui/panels.py:467
     ('GuitarRig', "The magnets act on the slow part of these wrists' path, and the quick strokes ride on top, kept out of the barriers. Without it, a strum-line magnet takes back most of a stroke."): '',
@@ -1483,7 +1483,7 @@ translations = {
     ('GuitarRig', 'The meshes have no faces to measure.'): '',
     # presets/acoustic.json, presets/bass.json, presets/strat.json, presets/ukulele.json
     ('GuitarRig', 'The mount is only a starting guess: pose the guitar on the character and use Capture Mount.'): '',
-    # core/baker.py:493
+    # core/baker.py:510
     ('GuitarRig', 'The neck aim did not settle on {unconverged_count} frames ({frames}): raise Iterations or lower Relax.'): '',
     # core/solve/results.py:153
     ('GuitarRig', 'The neck aim had not settled after {count} iterations: raise Iterations, or lower Relax if the guitar oscillates.'): '',
@@ -1509,7 +1509,7 @@ translations = {
     ('GuitarRig', 'The preset {name} is malformed: {detail}.'): '',
     # core/presets.py:143
     ('GuitarRig', 'The preset {name} is not valid JSON: {reason}.'): '',
-    # core/baker.py:471
+    # core/baker.py:488
     ('GuitarRig', 'The reach clamp acted on {count} frames.'): '',
     # ops/mount.py:109
     ('GuitarRig', 'The rig or bone map changed since calibration: calibrate again, then capture the mount again.'): '',
@@ -1529,11 +1529,11 @@ translations = {
     ('GuitarRig', 'The string face could not be told from the geometry: check that +Z points out of the strings, and use Flip Z if not.'): '',
     # core/solve/results.py:133
     ('GuitarRig', 'The {name} IK misses its target by {error:.1f} mm: check the arm bones for IK locks, limits or stretch.'): '',
-    # core/prepjob.py:521
+    # core/prepjob.py:517
     ('GuitarRig', 'The {name} elbow was too straight to swing on {count} frames ({frames}): only the shoulder turned.'): '',
-    # core/prepjob.py:546
+    # core/prepjob.py:542
     ('GuitarRig', 'The {name} fingers: {moves} moves snapped.'): '',
-    # core/prepjob.py:512
+    # core/prepjob.py:508
     ('GuitarRig', "The {name} hand's turns above {cutoff:g} Hz: {before:.1f}° → {after:.1f}° RMS, speed {speed_before:.0f} → {speed_after:.0f}°/s (95th percentile)"): '',
     # core/autoland.py:107
     ('GuitarRig', 'The {name} preset has no neck measurements to place landmarks from.'): '',
@@ -1545,7 +1545,7 @@ translations = {
     ('GuitarRig', "The {name} preset was saved without its guitar's heel: the Neck/Body Barrier and the strum line are placed from where the neck narrows. Check them, or save the preset again."): '',
     # core/solve/results.py:128
     ('GuitarRig', "The {name} wrist target was out of reach: it was kept within {reach_clamp:.1%} of the arm length, or the mocap wrist's distance if that is further."): '',
-    # core/prepjob.py:494
+    # core/prepjob.py:490
     ('GuitarRig', "The {name} wrist's travel above {cutoff:g} Hz: {before:.1f} → {after:.1f} cm RMS (99th percentile {peak_before:.1f} → {peak_after:.1f} cm)"): '',
     # rig/build.py:190
     ('GuitarRig', 'The {side_name} IK chain is not mapped to existing bones: check the bone map.'): '',
@@ -1559,19 +1559,19 @@ translations = {
     ('GuitarRig', 'The {side} arm has its own IK ({constraints}): mute it while you solve, or the pole target is ignored.'): '',
     # core/prepjob.py:111
     ('GuitarRig', "The {side} arm's bones are not mapped as a chain: check the bone map."): '',
-    # core/prepjob.py:540
+    # core/prepjob.py:536
     ('GuitarRig', "The {side} fingers' presses and releases: {before:.0f} → {after:.0f} frames from 10 % to 90 % (median of {count}); {moves} moves snapped."): '',
     # core/calibrate.py:216
     ('GuitarRig', 'The {side} forearm and hand start at the same place in rest pose.'): '',
     # core/prepjob.py:130
     ('GuitarRig', 'The {side} thumb or index finger is missing: Swing is off.'): '',
-    # core/prepjob.py:431
+    # core/prepjob.py:432
     ('GuitarRig', "The {side} twist bone's fixed axis is {angle:.0f}° off the forearm: Roll turns it about the forearm."): '',
     # ops/guitar.py:434
     ('GuitarRig', 'There are no landmarks to save.'): '',
     # ops/bake.py:89
     ('GuitarRig', 'There is no bake'): '',
-    # core/baker.py:624
+    # core/baker.py:629
     ('GuitarRig', 'There is no bake to smooth.'): '',
     # ops/rig.py:86
     ('GuitarRig', 'There is no helper rig'): '',
@@ -1731,7 +1731,7 @@ translations = {
     ('GuitarRig', '{arm_len:.3f} m  ×{ratio_arm:.3f}'): '',
     # ops/guitar.py:283
     ('GuitarRig', '{axis} flipped by hand.'): '',
-    # core/diagnostics.py:252
+    # core/diagnostics.py:258
     ('GuitarRig', '{count:.0f} passes'): '',
     # ui/panels.py:596
     ('GuitarRig', '{count}, not settled'): '',
@@ -1741,7 +1741,7 @@ translations = {
     ('GuitarRig', '{distance:.1f} cm away, {state}'): '',
     # core/calibrate.py:231
     ('GuitarRig', '{estimated} fingertip(s) estimated from the finger joints because the bone tails look unreliable.'): '',
-    # core/baker.py:483
+    # core/baker.py:500
     ('GuitarRig', '{first}-{last} {mode}'): '',
     # core/jobs/base.py:50
     ('GuitarRig', '{frames} and {count} more'): '',
@@ -1761,7 +1761,7 @@ translations = {
     ('GuitarRig', '{method}  ×{length:.2f} ×{width:.2f} ×{depth:.2f}'): '',
     # ui/panels.py:564
     ('GuitarRig', '{mode} (range {range_number})'): '',
-    # core/baker.py:104
+    # core/baker.py:105
     ('GuitarRig', "{name} has constraints ({constraints}) that act on top of the baked keys: the baked arm will differ from the solve. Mute them, or bake the rig's FK controls."): '',
     # ops/guitar.py:500
     ('GuitarRig', '{name} is hidden or in an excluded collection.'): '',
@@ -1781,6 +1781,8 @@ translations = {
     ('GuitarRig', '{operation} failed at frame {frame}: {error}'): '',
     # ops/job.py:108
     ('GuitarRig', '{operation}: frame {frame} ({progress:.0%}). Esc to cancel.'): '',
+    # core/writes.py:77
+    ('GuitarRig', '{owner}: NLA track "{track}" changed during playback. Check the strips and retry.'): '',
     # core/layers.py:50
     ('GuitarRig', '{owner}: NLA track "{track}" mixes {layer} with other strips. Move the other strips to separate tracks first.'): '',
     # ui/panels.py:228

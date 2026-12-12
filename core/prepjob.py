@@ -29,7 +29,6 @@ import math
 import time
 from dataclasses import dataclass, field
 
-import bpy
 import numpy as np
 
 from ..i18n import mark, msg
@@ -38,6 +37,7 @@ from .bonemap import SIDES
 from .hand import FRET_FINGERS, FRET_SIDE, PICK_SIDE, PICK_TIPS, SIDE_NAMES
 from .jobs import Job, JobError, Temp, check_layers, end_preview, format_frames, frame_range, scene_fps
 from .keys import rotation_path, write_channels
+from .writes import LayerWrite
 
 CONTEXT_S = 1.5             # seconds of mocap sampled beyond each end of the bake range, but not keyed
 REPORT_CUTOFF = 1.0         # Hz: the report measures the motion above this
@@ -347,20 +347,21 @@ class PrepJob(Job):
             rotations[name] = prep.to_matrices(q[self.keyed])
 
         report = self._report(context, arm_poses, finger_quats, clamped, moves, stats)
-        self._write(context, rotations, locations)
-        self.temp.restore()
-        elapsed = max(time.perf_counter() - self.started, 1e-9)
-        count = len(range(self.start, self.end + 1))
-        lines = [('INFO', msg(
-            'Prepped frames {start}-{end} ({count} frames) in {elapsed:.1f} s: '
-            '{bones} bones keyed on the GuitarPrep layer.',
-            start=self.start, end=self.end, count=count, elapsed=elapsed,
-            bones=len(set(rotations) | set(locations))))]
-        lines += report + self.messages
-        if keys.has_bake(obj):
-            lines.append(('WARNING', msg("The bake still holds the arms solved from the mocap before this prep: bake "
-                                     "again.")))
-        options.report = calibrate.format_messages(lines)
+        with LayerWrite(scene, PrepError) as batch:
+            self._write(context, rotations, locations, batch)
+            elapsed = max(time.perf_counter() - self.started, 1e-9)
+            count = len(range(self.start, self.end + 1))
+            lines = [('INFO', msg(
+                'Prepped frames {start}-{end} ({count} frames) in {elapsed:.1f} s: '
+                '{bones} bones keyed on the GuitarPrep layer.',
+                start=self.start, end=self.end, count=count, elapsed=elapsed,
+                bones=len(set(rotations) | set(locations))))]
+            lines += report + self.messages
+            if keys.has_bake(obj):
+                lines.append(('WARNING', msg("The bake still holds the arms solved from the mocap before this prep: "
+                                             "bake again.")))
+            batch.set(options, 'report', calibrate.format_messages(lines))
+            self.temp.restore()
         return lines
 
     def _picking_hand(self, poses, options, strengths, stats):
@@ -448,14 +449,14 @@ class PrepJob(Job):
 
     # Writing -------------------------------------------------------------------------------------------------
 
-    def _write(self, context, rotations, locations):
+    def _write(self, context, rotations, locations, batch):
         """Key the GuitarPrep action and put it into the NLA."""
         settings = context.scene.gtr
         obj = self.obj
         check_layers((obj,), keys.ALL_ROLES, PrepError)
         frames = np.arange(self.start, self.end + 1, dtype=np.float64)
         interpolation = settings.bake_interpolation
-        action = keys.new_action(f"{obj.name}_GuitarPrep", keys.PREP)
+        action = keys.new_action(f"{obj.name}_GuitarPrep", keys.PREP, batch)
         channels = keys.Channels(action, obj)
         for name in bake.parent_first(obj.data.bones, set(rotations) | set(locations)):
             pbone = obj.pose.bones[name]
@@ -465,18 +466,13 @@ class PrepJob(Job):
                                bake.rotation_channels(rotations[name], mode), frames, name, interpolation)
             if name in locations:
                 write_channels(channels, pbone.path_from_id("location"), locations[name], frames, name, interpolation)
-        settings.prep.serial += 1
+        batch.set(settings.prep, 'serial', settings.prep.serial + 1)
         action[keys.PREP_SERIAL_PROP] = settings.prep.serial
         action[SETTINGS_PROP] = snapshot(settings.prep)
         action[RANGE_PROP] = [self.start, self.end]
-        keys.record_static(obj, set(rotations) | set(locations))
+        keys.record_static(batch, obj, keys.static_values(obj, set(rotations) | set(locations)))
         self.temp.unmute()
-        strip, old = keys.place_prep(obj, action, channels.slot, self.start)
-        for item in old:
-            if item.users == 0:
-                bpy.data.actions.remove(item)
-        action.name = f"{obj.name}_GuitarPrep"
-        strip.name = action.name
+        keys.place_prep(obj, action, channels.slot, self.start, batch)
 
     # Report --------------------------------------------------------------------------------------------------
 
@@ -564,17 +560,14 @@ def remove(context, rig=None):
     obj = settings.armature
     check_layers((obj,), (keys.PREP,), PrepError)
     end_preview(settings, rig)
-    removed = 0
-    for action in keys.remove_prep(obj):
-        if action.users == 0:
-            bpy.data.actions.remove(action)
-            removed += 1
-    scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
-    messages = [('INFO', msg('Removed the prep. Actions removed: {count}.', count=removed))]
-    found = keys.bake_strips(obj).get(keys.ARM)
-    if found is not None and found[1].action.get(keys.PREP_SERIAL_PROP, 0):
-        messages.append(('WARNING', msg("The bake was made from a prep: bake again.")))
-    settings.prep.report = calibrate.format_messages(messages)
+    with LayerWrite(scene, PrepError) as batch:
+        keys.remove_prep(obj, batch)
+        messages = [('INFO', msg('Removed the prep. Actions removed: {count}.', count=batch.removed_count()))]
+        found = keys.bake_strips(obj).get(keys.ARM)
+        if found is not None and found[1].action.get(keys.PREP_SERIAL_PROP, 0):
+            messages.append(('WARNING', msg("The bake was made from a prep: bake again.")))
+        batch.set(settings.prep, 'report', calibrate.format_messages(messages))
+        scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
     return messages
 
 

@@ -55,6 +55,7 @@ from .hand import SIDE_NAMES
 from .jobs import Job, JobError, Temp, check_layers, check_tweak, end_preview, format_frames, frame_range, scene_fps
 from .keys import rotation_path, write_channels
 from .solve.targets import clamp_targets
+from .writes import LayerWrite
 
 ROOT_PARENT_PROP = "gtr_bake_parent"    # on GTR_ROOT: its parent before the first bake
 VERIFY_FRAMES = 5
@@ -125,6 +126,20 @@ def root_messages(root):
     if _driven(root, ""):
         messages.append(('WARNING', msg("Drivers on GTR_ROOT override its baked keys.")))
     return messages
+
+
+def _reset_parent(root, parent, kind, bone, inverse):
+    root.parent = parent
+    root.parent_type = kind
+    root.parent_bone = bone
+    root.matrix_parent_inverse = inverse
+
+
+def _remember_parent(root, batch):
+    """The current parent can differ from the one recorded before the first bake."""
+    batch.remember(root, ROOT_PARENT_PROP)
+    batch.undo.callback(_reset_parent, root, root.parent, root.parent_type, root.parent_bone,
+                        root.matrix_parent_inverse.copy())
 
 
 def set_root_parent(root, armature, bone):
@@ -302,8 +317,8 @@ class BakeJob(Job):
         self.passthrough = {}
         self.started = time.perf_counter()
         end_preview(settings, rig)
-        keys.record_static(obj, solved)
-        keys.record_static(setup.root, transform=True)
+        self.arm_static = keys.static_values(obj, solved)
+        self.root_static = keys.static_values(setup.root, transform=True)
         self.temp = Temp(context, (obj, setup.root), keys.ROLES, settings.bake_hide_meshes)
 
     @property
@@ -365,26 +380,29 @@ class BakeJob(Job):
         interpolation = settings.bake_interpolation
         self.rig.set_active(False)
 
-        arm_action = keys.new_action(f"{obj.name}_GuitarBake", keys.ARM)
-        arm_action[keys.PREP_SERIAL_PROP] = self.prep_serial
-        arm_channels = keys.Channels(arm_action, obj)
-        keyed = self._key_arms(obj, arm_channels, frames, interpolation)
-        guitar_action = keys.new_action(f"{root.name}_GuitarBake", keys.GUITAR)
-        guitar_channels = keys.Channels(guitar_action, root)
-        self._key_guitar(obj, root, settings.guitar_space, guitar_channels, frames, interpolation)
+        with LayerWrite(context.scene, BakeError) as batch:
+            arm_action = keys.new_action(f"{obj.name}_GuitarBake", keys.ARM, batch)
+            arm_action[keys.PREP_SERIAL_PROP] = self.prep_serial
+            arm_channels = keys.Channels(arm_action, obj)
+            keyed = self._key_arms(obj, arm_channels, frames, interpolation)
+            guitar_action = keys.new_action(f"{root.name}_GuitarBake", keys.GUITAR, batch)
+            guitar_channels = keys.Channels(guitar_action, root)
+            self._key_guitar(obj, root, settings.guitar_space, guitar_channels, frames, interpolation)
 
-        self.temp.unmute()
-        for owner, role, action, channels in ((obj, keys.ARM, arm_action, arm_channels),
-                                              (root, keys.GUITAR, guitar_action, guitar_channels)):
-            self.messages += place(owner, role, action, channels.slot, self.start, self.end)
-        diagnostics.write(settings, self.diagnostics, root.users_collection or (context.scene.collection,))
-        error, error_frame = self._verify(context)
-        self.temp.restore()
-
-        elapsed = max(time.perf_counter() - self.started, 1e-9)
-        report = self._report(len(keyed), error, error_frame, elapsed)
-        report += self.messages
-        settings.bake_report = calibrate.format_messages(report)
+            self.temp.unmute()
+            keys.record_static(batch, obj, self.arm_static)
+            keys.record_static(batch, root, self.root_static)
+            _remember_parent(root, batch)
+            set_root_parent(root, obj if settings.guitar_space == 'CHEST' else None, self.chest)
+            for owner, role, action, channels in ((obj, keys.ARM, arm_action, arm_channels),
+                                                  (root, keys.GUITAR, guitar_action, guitar_channels)):
+                keys.place_bake(owner, role, action, channels.slot, self.start, (self.start, self.end), batch)
+            diagnostics.write(settings, self.diagnostics, root.users_collection or (context.scene.collection,), batch)
+            error, error_frame = self._verify(context)
+            elapsed = max(time.perf_counter() - self.started, 1e-9)
+            report = self._report(len(keyed), error, error_frame, elapsed) + self.messages
+            batch.set(settings, 'bake_report', calibrate.format_messages(report))
+            self.temp.restore()
         return report
 
     def cancel(self, context):
@@ -428,7 +446,6 @@ class BakeJob(Job):
         if space == 'CHEST':
             tail = np.array(Matrix.Translation((0.0, obj.data.bones[self.chest].length, 0.0)))
             local = np.linalg.inv(self.object_world @ self.fk[self.chest] @ tail) @ self.guitar
-        set_root_parent(root, obj if space == 'CHEST' else None, self.chest)
         loc, rot, scale = bake.decompose(local)
         mode = root.rotation_mode
         write_channels(channels, "location", loc, frames, TRANSFORM_GROUP, interpolation)
@@ -516,18 +533,6 @@ class BakeJob(Job):
         return lines
 
 
-def place(owner, role, action, slot, start, end):
-    """Put a bake action into the owner's NLA (keys.place_bake), delete the actions of the bake it replaces, and
-    give the new one their name. Returns messages."""
-    strip, _, old, messages = keys.place_bake(owner, role, action, slot, start, (start, end))
-    for item in old:
-        if item.users == 0:
-            bpy.data.actions.remove(item)
-    action.name = f"{owner.name}_GuitarBake"
-    strip.name = action.name
-    return messages
-
-
 def bake_owners(settings):
     """The objects a bake keys: the character and GTR_ROOT (and the armature the rig was built on, if it is
     another)."""
@@ -556,7 +561,7 @@ def _euler_order(owner, data_path):
     return mode if mode in bake.EULER_ORDERS else 'XYZ'
 
 
-def smooth_action(action, owner, cutoff, fps, reference=None):
+def smooth_action(action, owner, cutoff, fps, reference=None, *, batch):
     """Low-pass every F-curve of `action`, a bake of `owner`, at `cutoff` Hz (filters.filtfilt); rotations as
     quaternions. Curves need evenly spaced keys. With `reference`, a function (data path, mode, frames) -> the
     channel values (n, k) the FK pose has there, or None, only the correction is smoothed: the baked rotation
@@ -599,7 +604,7 @@ def smooth_action(action, owner, cutoff, fps, reference=None):
         else:
             values = filters.filtfilt(values, cutoff, fs)
         for column, i in enumerate(indices):
-            keys.set_values(curves[i], values[:, column])
+            keys.set_values(batch.edit_curve(curves[i]), values[:, column])
         smoothed += len(indices)
     return smoothed, skipped
 
@@ -668,9 +673,20 @@ class SmoothJob(Job):
         return bake.rotation_channels(rot, mode) if mode is not None else None
 
     def finish(self, context):
+        check_tweak((owner for owner, _ in self.found.values()), BakeError)
         if self.temp is not None:
             self.temp.unmute()
         scene = context.scene
+        with LayerWrite() as batch:
+            messages = self._smooth(scene, batch)
+            batch.set(scene.gtr, 'bake_report', calibrate.format_messages(messages))
+            if self.temp is not None:
+                self.temp.restore()
+            else:
+                scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
+        return messages
+
+    def _smooth(self, scene, batch):
         settings = scene.gtr
         fps = scene_fps(scene)
         lines = []
@@ -680,7 +696,8 @@ class SmoothJob(Job):
             owner, action = self.found[role]
             arm = role == keys.ARM
             correction = arm and settings.smooth_mode == 'CORRECTION'
-            smoothed, skipped = smooth_action(action, owner, cutoff, fps, self._reference if correction else None)
+            smoothed, skipped = smooth_action(action, owner, cutoff, fps, self._reference if correction else None,
+                                               batch=batch)
             if not filters.can_filter(cutoff, fps):
                 text = msg(
                     'The arm cutoff, {cutoff:g} Hz, is above what {fps:g} frames/s can show: nothing changed' if arm
@@ -698,16 +715,11 @@ class SmoothJob(Job):
             if skipped:
                 text += msg('. Skipped curves whose keys are not one per frame: {skipped}', skipped=skipped)
             lines.append(text + ".")
-        if self.temp is not None:
-            self.temp.restore()
-        else:
-            scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
         messages = [('INFO', text) for text in lines]
         if keys.ARM in self.found and settings.smooth_mode == 'KEYS' and keys.has_prep(self.found[keys.ARM][0]):
             messages.append(('WARNING', msg("Smoothing the arm keys also smooths away the prep's quick motion: use Smooth "
                                         "Correction to keep it.")))
         messages.append(('INFO', msg("Re-clamp restores the contacts that smoothing loosened.")))
-        settings.bake_report = calibrate.format_messages(messages)
         return messages
 
 
@@ -801,6 +813,15 @@ class ReclampJob(Job):
     def finish(self, context):
         settings = context.scene.gtr
         obj = self.rig.armature
+        check_tweak((obj,), BakeError)
+        with LayerWrite() as batch:
+            self._write(obj, settings.bake_interpolation, batch)
+            report = self._report()
+            batch.set(settings, 'bake_report', calibrate.format_messages(report))
+            self.temp.restore()
+        return report
+
+    def _write(self, obj, interpolation, batch):
         bones = obj.data.bones
         frames = np.array(self.frames, dtype=np.float64)
         channels = keys.Channels(self.action, obj, self.slot)
@@ -818,11 +839,7 @@ class ReclampJob(Job):
             old = bake.pose_to_basis(bones, {name: self.poses[name] for name in path}, parents_all)
             for name in path:
                 self._write_bone(channels, obj.pose.bones[name], frames, indices, new[name], old[name],
-                                 settings.bake_interpolation)
-        self.temp.restore()
-        report = self._report()
-        settings.bake_report = calibrate.format_messages(report)
-        return report
+                                 interpolation, batch)
 
     def cancel(self, context):
         try:
@@ -831,7 +848,7 @@ class ReclampJob(Job):
             pass
         self.temp.restore()
 
-    def _write_bone(self, channels, pbone, frames, indices, new, old, interpolation):
+    def _write_bone(self, channels, pbone, frames, indices, new, old, interpolation, batch):
         """Write the re-solved basis `new` of a bone at frames[indices]; `old` is its played-back basis on every
         frame, for the curves that have to be created."""
         loc, rot, scale = bake.decompose(new)
@@ -852,14 +869,18 @@ class ReclampJob(Job):
                     reference = [[curve.evaluate(frames[i]) for curve in curves] for i in indices]
                     values = channels_near(values, mode, reference)
                 for k, curve in enumerate(curves):
-                    keys.set_at(curve, frames[indices], values[:, k])
+                    keys.set_at(batch.edit_curve(curve, resize=True), frames[indices], values[:, k])
                 continue
             full = before.copy()
             full[indices] = values
             if rotation:
                 full = bake.rotation_channels(full, mode)
             for k, curve in enumerate(curves):
-                keys.write(curve or channels.new(path, k, pbone.name), frames, full[:, k], interpolation)
+                if curve is None:
+                    curve = batch.add_curve(channels, path, k, pbone.name)
+                else:
+                    batch.edit_curve(curve, resize=True)
+                keys.write(curve, frames, full[:, k], interpolation)
 
     def _report(self):
         metres = self.setup.cal.metres_per_bu
@@ -887,24 +908,19 @@ def remove_bake(context, rig=None):
     owners = bake_owners(settings)
     check_layers(owners, keys.ROLES, BakeError)
     end_preview(settings, rig)
-    removed, kept = 0, []
-    for owner in owners:
-        if ROOT_PARENT_PROP in owner:
-            restore_root_parent(owner)
-        actions, refine = keys.remove_bake(owner)
-        for action in actions:
-            if action.users == 0:
-                bpy.data.actions.remove(action)
-                removed += 1
-        for action in refine:
-            action.use_fake_user = True
-            kept.append(action.name)
-    diagnostics.remove(settings)
-    scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
-    messages = [('INFO', msg('Removed the bake. Actions removed: {count}.', count=removed))]
-    if kept:
-        messages.append(('INFO', msg(
-            'Kept the refine actions with your keys ({names}) with a fake user.',
-            names=', '.join(kept))))
-    settings.bake_report = calibrate.format_messages(messages)
+    with LayerWrite(scene, BakeError) as batch:
+        kept = []
+        for owner in owners:
+            if ROOT_PARENT_PROP in owner:
+                _remember_parent(owner, batch)
+                restore_root_parent(owner)
+            kept.extend(action.name for action in keys.remove_bake(owner, batch))
+        diagnostics.remove(settings, batch)
+        messages = [('INFO', msg('Removed the bake. Actions removed: {count}.', count=batch.removed_count()))]
+        if kept:
+            messages.append(('INFO', msg(
+                'Kept the refine actions with your keys ({names}) with a fake user.',
+                names=', '.join(dict.fromkeys(kept)))))
+        batch.set(settings, 'bake_report', calibrate.format_messages(messages))
+        scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
     return messages

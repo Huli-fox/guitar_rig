@@ -134,6 +134,9 @@ the mixed track. It identifies the layer by the Action, so renaming a track does
 After the last layer is removed, a retimed source strip or one with animated influence stays in the NLA
 to preserve your edits.
 
+During a re-bake, GuitarRig keeps the old tracks until both the character and the guitar have been
+written and checked. If writing or checking fails, the previous bake and its diagnostics are restored.
+
 The arm channels:
 - The three mapped bones of each arm (upper arm, forearm, hand) always get rotation keys, in each bone's own rotation mode.
 - Twist bones between them are keyed only if the solve turned them.
