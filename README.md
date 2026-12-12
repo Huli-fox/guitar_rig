@@ -294,6 +294,8 @@ The diagnostics describe the solve, not later Smooth or Re-clamp passes. Remove 
 
 ## For developers
 
+See [the modularization plan (中文)](REFACTORING.md) for the task, hand and solver boundaries and the roadmap for score-driven fingering.
+
 GuitarRig supports Blender's native translation system. To add or update a language,
 see [Translating GuitarRig](TRANSLATING.md). Catalogs live in `i18n/locales/`; missing
 translations fall back to English. The interface follows Blender's language and its

@@ -113,6 +113,16 @@ def write(fcurve, frames, values, interpolation='LINEAR'):
     fcurve.update()
 
 
+def rotation_path(mode):
+    return {'QUATERNION': "rotation_quaternion", 'AXIS_ANGLE': "rotation_axis_angle"}.get(mode, "rotation_euler")
+
+
+def write_channels(channels, data_path, values, frames, group, interpolation):
+    """Key values shaped (frames, components) on one F-curve per component."""
+    for index in range(values.shape[1]):
+        write(channels.new(data_path, index, group), frames, values[:, index], interpolation)
+
+
 def read(fcurve):
     """(frames, values) of the keys of `fcurve` as float64 arrays."""
     count = len(fcurve.keyframe_points)

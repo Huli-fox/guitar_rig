@@ -18,6 +18,7 @@ from bpy.types import PropertyGroup
 
 from .i18n import CONTEXT
 from .core import bonemap, calibrate, diagnostics, filters, magnets, presets
+from .core.hand import MAGNET_FINGERS
 
 SIDE_ITEMS = (
     ('L', "Left", "The character's left hand"),
@@ -28,11 +29,7 @@ MODE_ITEMS = (
     ('ALIGN', "Align", "The guitar stays on the chest and the fretting hand slides along the fretboard edge "
                        "(SAO's Alt+A mode)"),
 )
-FINGER_ITEMS = (
-    ('INDEX', "Index", ""),
-    ('MIDDLE', "Middle", ""),
-    ('RING', "Ring", ""),
-)
+FINGER_ITEMS = tuple((name, name.title(), "") for name in MAGNET_FINGERS)
 
 # SAO defaults; MMD lengths are converted to metres (1 MMD unit = 1/11 m).
 SAO_AIM_HAND_OFFSET = (0.6 / 11.0, -0.25 / 11.0, 0.0)
@@ -114,7 +111,7 @@ class GTR_Magnet(PropertyGroup):
         items=(('NONE', "None", "The hand point itself meets the plane"),
                ('V2', "Fingertip v2", "Shift the hand so that the nearest fingertip lands on the plane")), translation_context=CONTEXT)
     fingers: EnumProperty(name="Fingers", items=FINGER_ITEMS, options={'ENUM_FLAG'},
-                          default={'INDEX', 'MIDDLE', 'RING'}, update=_redraw, translation_context=CONTEXT)
+                          default=set(MAGNET_FINGERS), update=_redraw, translation_context=CONTEXT)
     fingertip_offset_m: FloatProperty(
         name="Fingertip Offset", default=0.0, precision=4, update=_redraw,
         description="SAO's reference_point_offset_distance: shifts the plane along its normal for the fingertips. "
