@@ -43,6 +43,33 @@ class JobTest(unittest.TestCase):
                     job.run(None)
                 self.assertEqual(job.cancellations, 1)
 
+    def test_failed_modal_start_cancels_only_acquired_resources(self):
+        for failure in ('timer', 'progress', 'handler'):
+            with self.subTest(failure=failure):
+                manager = Mock()
+                if failure == 'timer':
+                    manager.event_timer_add.side_effect = RuntimeError('timer unavailable')
+                elif failure == 'progress':
+                    manager.progress_begin.side_effect = RuntimeError('progress unavailable')
+                else:
+                    manager.modal_handler_add.return_value = False
+                context = SimpleNamespace(window_manager=manager, window=None, workspace=None)
+                job = FailingJob('step')
+                runner = JobOperator()
+                runner._start = Mock(return_value=job)
+                runner.report = Mock()
+                runner.bl_label = 'Bake'
+                with patch('traceback.print_exc'):
+                    self.assertEqual(runner.invoke(context, None), {'CANCELLED'})
+                runner.cancel(context)
+                self.assertEqual(job.cancellations, 1)
+                self.assertEqual(manager.progress_end.call_count, int(failure == 'handler'))
+                if failure == 'timer':
+                    manager.event_timer_remove.assert_not_called()
+                else:
+                    manager.event_timer_remove.assert_called_once_with(manager.event_timer_add.return_value)
+                self.assertEqual(runner.report.call_args.args[0], {'ERROR'})
+
     def test_modal_finish_failure_releases_timer_once(self):
         manager = Mock()
         context = SimpleNamespace(window_manager=manager, workspace=None)
@@ -50,6 +77,7 @@ class JobTest(unittest.TestCase):
         job = FailingJob('finish')
         runner._job = job
         runner._timer = timer = object()
+        runner._progress = True
         runner.report = Mock()
         runner.bl_label = 'Bake'
         with patch('traceback.print_exc'):
@@ -116,6 +144,28 @@ class LinkedMeshTest(BakeTest):
 class SceneJobTest(BakeTest):
     build_rig = staticmethod(rigs.mmd)
 
+    def test_rejected_operations_leave_the_current_preview_controllable(self):
+        animate(self.obj, self.root, frames=range(1, 5))
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        for operation in (baker.BakeJob, prepjob.PrepJob, baker.ReclampJob, solver.solve):
+            with self.subTest(operation=operation.__name__):
+                preview = solver.solve(bpy.context, self.rig)
+                if operation is baker.BakeJob:
+                    self.root.delta_location.x = 0.1
+                elif operation is prepjob.PrepJob:
+                    self.settings.use_scene_frame_range = False
+                    self.settings.frame_start, self.settings.frame_end = 4, 1
+                else:
+                    self.settings.mount_source = 'NONE'
+                with self.assertRaises(jobs.JobError):
+                    operation(bpy.context, self.rig)
+                self.root.delta_location.x = 0.0
+                self.settings.use_scene_frame_range = True
+                self.settings.mount_source = 'PRESET'
+                self.assertIs(solver.shown_result(self.scene), preview)
+                self.assertEqual(bpy.ops.gtr.clear_solve(), {'FINISHED'})
+                self.assertFalse(any(track.mute for track in self.obj.animation_data.nla_tracks))
+
     def test_removed_and_renamed_meshes(self):
         meshes = [obj for obj in self.scene.objects if obj.type == 'MESH' and not obj.hide_viewport]
         temp = jobs.Temp(bpy.context, (), (), True)
@@ -145,3 +195,22 @@ class SceneJobTest(BakeTest):
                 with self.assertRaisesRegex(RuntimeError, 'NLA tweak mode'):
                     operator()
                 self.assertIs(type(raised.exception), error)
+
+    def test_smooth_checks_all_edited_actions_in_both_modes(self):
+        animate(self.obj, self.root, frames=range(1, 5))
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        for owner, role in ((self.obj, keys.ARM), (self.root, keys.GUITAR)):
+            data = owner.animation_data
+            track, strip = keys.bake_strips(owner)[role]
+            data.nla_tracks.active = track
+            strip.select = True
+            data.use_tweak_mode = True
+            try:
+                self.assertTrue(data.use_tweak_mode)
+                for mode in ('KEYS', 'CORRECTION'):
+                    with self.subTest(role=role, mode=mode):
+                        self.settings.smooth_mode = mode
+                        with self.assertRaisesRegex(baker.BakeError, 'NLA tweak mode'):
+                            baker.SmoothJob(bpy.context, self.rig)
+            finally:
+                data.use_tweak_mode = False

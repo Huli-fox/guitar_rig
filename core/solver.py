@@ -117,8 +117,8 @@ def solve(context, rig, iterations=None):
     """Preview the current frame from mocap with fresh filters and keep the bake muted until deactivation."""
     scene = context.scene
     settings = scene.gtr
-    settings.solve_active = False
     setup = prepare(context, rig)
+    settings.solve_active = False
     keys.mute_for_solve(rig.armature)
     try:
         passthrough = sample_passthrough(context, rig, setup)

@@ -27,6 +27,8 @@ from contextlib import contextmanager
 import bpy
 import numpy as np
 
+from ..i18n import msg
+
 TAG = "gtr_bake"                    # custom property on the add-on's actions: their role
 ARM, GUITAR, REFINE, PREP = 'ARM', 'GUITAR', 'REFINE', 'PREP'
 ROLES = (ARM, GUITAR, REFINE)       # the tracks muted to read the mocap
@@ -243,8 +245,8 @@ def prep_serial(owner, playing=False):
     return int(found[1].action.get(PREP_SERIAL_PROP, 0))
 
 
-def mute(owners, roles=ROLES):
-    """Mute the add-on's tracks with strips of `roles` on `owners`; returns what `unmute` needs. Muting a bake or
+def _mute_tracks(owners, roles):
+    """Keep one identifying strip per muted track. Muting a bake or
     prep track also puts back the static values (record_static), so that the scene plays the source animation.
     Only then: muting a track has the animation evaluated again, which overrides the static values of the
     channels something still animates (a prep layer that plays on, the mocap)."""
@@ -252,8 +254,9 @@ def mute(owners, roles=ROLES):
     for owner in owners:
         muted = False
         for track, found in _our_tracks(owner):
-            if found & set(roles):
-                saved.append((owner.name, track.name, track.mute))
+            if found.intersection(roles):
+                strip = next(item for item in track.strips if is_ours(item.action) and item.action[TAG] in roles)
+                saved.append((owner, track, strip, track.mute))
                 track.mute = True
                 muted = muted or bool(found & {ARM, GUITAR, PREP})
         if muted:
@@ -261,14 +264,36 @@ def mute(owners, roles=ROLES):
     return saved
 
 
+def _mute_identity(owner, track, strip, was_muted):
+    return owner, track.as_pointer(), strip.as_pointer(), strip.action.session_uid, was_muted
+
+
+def mute(owners, roles=ROLES):
+    """Snapshot live track, strip and Action identities before yielding control to Blender."""
+    return [_mute_identity(*entry) for entry in _mute_tracks(owners, roles)]
+
+
+def _live_mutes(saved):
+    """Reacquire the track: Blender can reuse both track and strip addresses after deletion."""
+    for owner, track_id, strip_id, action_uid, value in saved:
+        try:
+            data = owner.animation_data
+        except ReferenceError:
+            continue
+        if data is None:
+            continue
+        track = next((item for item in data.nla_tracks if item.as_pointer() == track_id), None)
+        if track is None:
+            continue
+        for strip in track.strips:
+            if strip.as_pointer() == strip_id and strip.action is not None and strip.action.session_uid == action_uid:
+                yield owner, track, strip, value
+                break
+
+
 def unmute(saved):
-    """Undo `mute`. Tracks are found again by name: one may have been removed since."""
-    for owner_name, track_name, value in saved:
-        owner = bpy.data.objects.get(owner_name)
-        data = owner.animation_data if owner is not None else None
-        track = data.nla_tracks.get(track_name) if data is not None else None
-        if track is not None:
-            track.mute = value
+    for _, track, _, value in _live_mutes(saved):
+        track.mute = value
 
 
 @contextmanager
@@ -282,25 +307,67 @@ def muted(owners, roles=ROLES):
 
 
 SOLVE_MUTED_PROP = "gtr_solve_muted"    # on an owner: the tracks Solve Frame muted while the rig shows its solve
+_solve_mutes = {}
+
+
+def clear_solve_mutes():
+    """Discard runtime identities when Blender replaces the underlying data."""
+    _solve_mutes.clear()
+
+
+def _save_mute_names(owner, changed):
+    names = [{'name': track.name, 'strip': strip.name, 'action': strip.action.name_full}
+             for _, track, strip, _ in changed]
+    if names:
+        owner[SOLVE_MUTED_PROP] = names
+    elif SOLVE_MUTED_PROP in owner:
+        del owner[SOLVE_MUTED_PROP]
+
+
+def refresh_solve_mutes():
+    """Persist any renames made during the preview without saving transient RNA addresses."""
+    for uid, live in list(_solve_mutes.items()):
+        owner = live[0][0]
+        try:
+            active = owner.session_uid == uid and SOLVE_MUTED_PROP in owner
+        except ReferenceError:
+            active = False
+        if active:
+            _save_mute_names(owner, _live_mutes(live))
+        else:
+            del _solve_mutes[uid]
 
 
 def mute_for_solve(owner):
     """Mute the add-on's tracks on `owner` until `unmute_after_solve`: the solve the rig shows starts its IK from
     the mocap, as a bake does, and Blender's IK result depends on the pose it starts from."""
-    names = [track for _, track, was_muted in mute((owner,)) if not was_muted]
-    if names:
-        owner[SOLVE_MUTED_PROP] = list(set(names) | set(owner.get(SOLVE_MUTED_PROP, ())))
+    unmute_after_solve(owner)
+    changed = [entry for entry in _mute_tracks((owner,), ROLES) if not entry[-1]]
+    if changed:
+        _save_mute_names(owner, changed)
+        _solve_mutes[owner.session_uid] = [_mute_identity(*entry) for entry in changed]
 
 
 def unmute_after_solve(owner):
-    names = owner.get(SOLVE_MUTED_PROP)
-    if names is None:
+    """Use live identities across renames; only a reloaded preview needs the saved names."""
+    live = _solve_mutes.pop(owner.session_uid, None)
+    saved = owner.get(SOLVE_MUTED_PROP)
+    if saved is None:
         return
-    data = owner.animation_data
-    for name in names:
-        track = data.nla_tracks.get(name) if data is not None else None
-        if track is not None:
-            track.mute = False
+    if live is not None:
+        unmute(live)
+        del owner[SOLVE_MUTED_PROP]
+        return
+    tracks = [track for track, roles in _our_tracks(owner) if roles.intersection(ROLES)]
+    for entry in saved:
+        name = entry if isinstance(entry, str) else entry['name']
+        matches = [track for track in tracks if track.name == name]
+        if not isinstance(entry, str) and 'strip' in entry:
+            matches = [track for track in matches if any(
+                strip.name == entry['strip'] and strip.action is not None and strip.action.name_full == entry['action']
+                for strip in track.strips)]
+        if len(matches) == 1:
+            matches[0].mute = False
     del owner[SOLVE_MUTED_PROP]
 
 
@@ -387,6 +454,20 @@ def _move_to_top(data, track):
     return top
 
 
+def replaceable_bake_tracks(owner, error_type=ValueError):
+    """Only whole tracks containing exclusively baked strips may be replaced."""
+    tracks = []
+    for track, roles in _our_tracks(owner):
+        if not roles.intersection(BAKED):
+            continue
+        if any(strip.action is None or strip.action.get(TAG) not in BAKED for strip in track.strips):
+            raise error_type(msg(
+                '{owner}: NLA track "{track}" mixes GuitarBake with other strips. Move the other strips to '
+                'separate tracks before baking.', owner=owner.name, track=track.name))
+        tracks.append(track)
+    return tracks
+
+
 def place_bake(owner, role, action, slot, start, refine_range):
     """Put the bake `action` (role ARM or GUITAR) into the owner's NLA stack as described in the module notes.
 
@@ -395,12 +476,8 @@ def place_bake(owner, role, action, slot, start, refine_range):
     Returns (bake strip, pushed-down track or None, the old bake actions for the caller to delete, messages).
     """
     data = owner.animation_data or owner.animation_data_create()
-    old_actions, messages = [], []
-    for track, roles in _our_tracks(owner):
-        if roles & set(BAKED):
-            old_actions += [strip.action for strip in track.strips if is_ours(strip.action)
-                            and strip.action[TAG] in BAKED]
-            data.nla_tracks.remove(track)
+    old_actions, messages = set(), []
+    old_tracks = replaceable_bake_tracks(owner)
     found = bake_strips(owner)
     refine = found.get(REFINE)
     below, lift = None, False
@@ -411,6 +488,9 @@ def place_bake(owner, role, action, slot, start, refine_range):
         below = found[PREP][0]
     pushed = push_down(owner, None if lift else below)
     track = data.nla_tracks.new(prev=pushed if pushed is not None else below)
+    for old in old_tracks:
+        old_actions.update(strip.action for strip in old.strips)
+        data.nla_tracks.remove(old)
     track.name = TRACK_NAMES[role]
     strip = track.strips.new(action.name, int(math.floor(start)), action)
     if slot is not None:
@@ -437,11 +517,11 @@ def place_prep(owner, action, slot, start):
     pushed down, and the prep track goes right above it, under the bake and refine tracks.
     Returns (prep strip, the old prep actions for the caller to delete)."""
     data = owner.animation_data or owner.animation_data_create()
-    old_actions = []
+    old_actions = set()
     for track, roles in _our_tracks(owner):
         if PREP in roles:
-            old_actions += [strip.action for strip in track.strips if is_ours(strip.action)
-                            and strip.action[TAG] == PREP]
+            old_actions.update(strip.action for strip in track.strips if is_ours(strip.action)
+                               and strip.action[TAG] == PREP)
             data.nla_tracks.remove(track)
     ours = [track for track, _ in _our_tracks(owner)]
     below = _track_below(data, ours[0]) if ours else None

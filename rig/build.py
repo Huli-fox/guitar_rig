@@ -328,10 +328,29 @@ def _frame_change_pre(scene, depsgraph=None):
         deactivate(settings)
 
 
+@persistent
+def _discard_preview_ids(*args):
+    keys.clear_solve_mutes()
+
+
+@persistent
+def _save_preview_names(*args):
+    keys.refresh_solve_mutes()
+
+
 def register():
     bpy.app.handlers.frame_change_pre.append(_frame_change_pre)
+    bpy.app.handlers.save_pre.append(_save_preview_names)
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        handlers.append(_discard_preview_ids)
 
 
 def unregister():
     if _frame_change_pre in bpy.app.handlers.frame_change_pre:
         bpy.app.handlers.frame_change_pre.remove(_frame_change_pre)
+    if _save_preview_names in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(_save_preview_names)
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        if _discard_preview_ids in handlers:
+            handlers.remove(_discard_preview_ids)
+    keys.clear_solve_mutes()

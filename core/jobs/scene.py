@@ -26,6 +26,14 @@ def check_tweak(owners, error_type=JobError):
             raise error_type(msg('{name} is in NLA tweak mode: leave it in the NLA editor first.', name=owner.name))
 
 
+def end_preview(settings, rig):
+    """Release a Solve Frame preview only after the job has validated its inputs."""
+    settings.solve_active = False
+    if rig is not None:
+        rig.set_active(False)
+    keys.unmute_after_solve(settings.armature)
+
+
 class Temp:
     """Save the frame, mute selected layers and optionally hide meshes until restore."""
 

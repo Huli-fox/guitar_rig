@@ -279,6 +279,7 @@ The diagnostics describe the solve, not later Smooth or Re-clamp passes. Remove 
 | Symptom | What to check |
 |---|---|
 | "The IK misses its target" | IK locks, limits or stretch on the arm bones, or a chain that does not reach |
+| "NLA track … mixes GuitarBake with other strips" | Move the other strips to separate tracks in the NLA Editor. Keep GuitarRefine above GuitarBake, then bake again. |
 | "Played back, the bake is … mm from the solve" | Constraints, drivers or NLA tracks acting on top of the baked arm bones or `GTR_ROOT` |
 | The guitar wobbles between iterations | Lower **Relax**, or raise **Iterations** (Solve > Options) |
 | "The neck aim was limited … the fretting wrist moved … to the neck instead" | The fretting hand was further from the neck than **Max Swing** covers, and the arm made up the rest. Nothing to fix; for a smaller wrist correction check the mount, or raise **Max Swing**. |

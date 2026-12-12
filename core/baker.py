@@ -52,7 +52,7 @@ from . import bake, calibrate, diagnostics, filters, keys, magnets, modes, prep,
 from .bake import ROTATION_TOLERANCE
 from .bonemap import SIDES
 from .hand import SIDE_NAMES
-from .jobs import Job, JobError, Temp, check_tweak, format_frames, frame_range, scene_fps
+from .jobs import Job, JobError, Temp, check_tweak, end_preview, format_frames, frame_range, scene_fps
 from .keys import rotation_path, write_channels
 from .solve.targets import clamp_targets
 
@@ -259,6 +259,12 @@ class Stats:
                 self.largest, self.largest_frame = moved, frame
 
 
+def _check_bake_layers(armature, root):
+    check_tweak((armature, root), BakeError)
+    for owner in (armature, root):
+        keys.replaceable_bake_tracks(owner, BakeError)
+
+
 class BakeJob(Job):
     """Bake the frame range (see the module notes). Raises BakeError or solver.SolveError when the scene is not
     ready; from then on the scene is in the job's hands until `finish` or `cancel`."""
@@ -271,10 +277,7 @@ class BakeJob(Job):
         self.start, self.end = frame_range(scene)
         if self.end < self.start:
             raise BakeError(msg("The frame range is empty."))
-        check_tweak((obj, settings.guitar_root), BakeError)
-        settings.solve_active = False
-        rig.set_active(False)
-        keys.unmute_after_solve(obj)
+        _check_bake_layers(obj, settings.guitar_root)
         self.setup = setup = solver.prepare(context, rig)
         self.messages = list(setup.messages) + root_messages(setup.root)
         self.paths = {side: chain_path(obj, rig.chains[side]) for side in SIDES}
@@ -304,6 +307,7 @@ class BakeJob(Job):
         self.pre_chest = np.empty((len(self.prepass), 4, 4))
         self.passthrough = {}
         self.started = time.perf_counter()
+        end_preview(settings, rig)
         keys.record_static(obj, solved)
         keys.record_static(setup.root, transform=True)
         self.temp = Temp(context, (obj, setup.root), keys.ROLES, settings.bake_hide_meshes)
@@ -362,6 +366,7 @@ class BakeJob(Job):
     def finish(self, context):
         settings = context.scene.gtr
         obj, root = self.rig.armature, self.setup.root
+        _check_bake_layers(obj, root)
         frames = np.array(self.frames, dtype=np.float64)
         interpolation = settings.bake_interpolation
         self.rig.set_active(False)
@@ -623,14 +628,10 @@ class SmoothJob(Job):
                 self.found[role] = (owner, found[1].action)
         if not self.found:
             raise BakeError(msg("There is no bake to smooth."))
+        check_tweak((owner for owner, _ in self.found.values()), BakeError)
         self.frames, self.basis, self.temp = [], {}, None
         if settings.smooth_mode == 'CORRECTION' and keys.ARM in self.found:
             obj, action = self.found[keys.ARM]
-            check_tweak((obj,), BakeError)
-            if rig is not None:
-                rig.set_active(False)
-            settings.solve_active = False
-            keys.unmute_after_solve(obj)
             names, frames = set(), set()
             for fcurve in keys.fcurves(action):
                 match = _BONE_PATH.match(fcurve.data_path)
@@ -639,6 +640,7 @@ class SmoothJob(Job):
                     frames.update(int(round(f)) for f in keys.read(fcurve)[0])
             self.frames = sorted(frames)
             self.basis = {name: np.empty((len(self.frames), 4, 4)) for name in names}
+            end_preview(settings, rig)
             self.temp = Temp(context, (obj,), keys.ROLES, settings.bake_hide_meshes)
         self.index = 0
 
@@ -736,9 +738,6 @@ class ReclampJob(Job):
         check_tweak((obj,), BakeError)
         strip = found[1]
         self.action, self.slot = strip.action, getattr(strip, "action_slot", None)
-        settings.solve_active = False
-        rig.set_active(False)
-        keys.unmute_after_solve(obj)
         self.setup = solver.prepare(context, rig)
         self.paths = {side: chain_path(obj, rig.chains[side]) for side in SIDES}
         self.frames = list(range(math.ceil(strip.frame_start - 1e-6), math.floor(strip.frame_end + 1e-6) + 1))
@@ -749,6 +748,7 @@ class ReclampJob(Job):
         self.pushes = {side: {} for side in SIDES}      # side -> {frame index: how far the wrist was pushed}
         self.tolerance = settings.reclamp_tolerance_m / self.setup.cal.metres_per_bu
         self.index = 0
+        end_preview(settings, rig)
         self.temp = Temp(context, (obj,), (keys.REFINE,), settings.bake_hide_meshes)
 
     def step(self, context):

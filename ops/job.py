@@ -16,6 +16,7 @@ class JobOperator:
 
     _job = None
     _timer = None
+    _progress = False
 
     def make_job(self, context, rig):
         raise NotImplementedError
@@ -49,10 +50,15 @@ class JobOperator:
             return {'CANCELLED'}
         self._job = job
         wm = context.window_manager
-        self._timer = wm.event_timer_add(0.01, window=context.window)
-        wm.progress_begin(0, 100)
-        wm.modal_handler_add(self)
-        self._status(context)
+        try:
+            self._timer = wm.event_timer_add(0.01, window=context.window)
+            wm.progress_begin(0, 100)
+            self._progress = True
+            self._status(context)
+            if not wm.modal_handler_add(self):
+                raise JobError(msg('Blender could not start the interactive task.'))
+        except Exception as exc:
+            return self._failed(context, exc)
         return {'RUNNING_MODAL'}
 
     def modal(self, context, event):
@@ -75,20 +81,26 @@ class JobOperator:
                 return {'RUNNING_MODAL'}
             messages = job.finish(context)
         except Exception as exc:
-            traceback.print_exc()
-            self.cancel(context)
-            self.report({'ERROR'}, rpt(msg(
-                '{operation} failed at frame {frame}: {error}',
-                operation=msg(self.bl_label), frame=job.frame, error=exc)))
-            return {'CANCELLED'}
+            return self._failed(context, exc)
         self._end(context)
         return self._finished(context, messages)
+
+    def _failed(self, context, exc):
+        traceback.print_exc()
+        frame = self._job.frame
+        self.cancel(context)
+        self.report({'ERROR'}, rpt(msg(
+            '{operation} failed at frame {frame}: {error}',
+            operation=msg(self.bl_label), frame=frame, error=exc)))
+        return {'CANCELLED'}
 
     def cancel(self, context):
         job = self._job
         if job is not None:
-            self._end(context)
-            job.cancel(context)
+            try:
+                self._end(context)
+            finally:
+                job.cancel(context)
 
     def _status(self, context):
         job = self._job
@@ -103,6 +115,8 @@ class JobOperator:
         if self._timer is not None:
             wm.event_timer_remove(self._timer)
             self._timer = None
-        wm.progress_end()
-        if context.workspace is not None:
-            context.workspace.status_text_set(None)
+        if self._progress:
+            self._progress = False
+            wm.progress_end()
+            if context.workspace is not None:
+                context.workspace.status_text_set(None)

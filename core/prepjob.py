@@ -36,7 +36,7 @@ from ..i18n import mark, msg
 from . import bake, bonemap, calibrate, hand, keys, prep
 from .bonemap import SIDES
 from .hand import FRET_FINGERS, FRET_SIDE, PICK_SIDE, PICK_TIPS, SIDE_NAMES
-from .jobs import Job, JobError, Temp, check_tweak, format_frames, frame_range, scene_fps
+from .jobs import Job, JobError, Temp, check_tweak, end_preview, format_frames, frame_range, scene_fps
 from .keys import rotation_path, write_channels
 
 CONTEXT_S = 1.5             # seconds of mocap sampled beyond each end of the bake range, but not keyed
@@ -261,10 +261,6 @@ class PrepJob(Job):
             raise PrepError(msg(
                 'Every tool is off (Intensity 0, or each strength neutral): there is nothing to apply.'))
         check_tweak((obj,), PrepError)
-        settings.solve_active = False
-        if rig is not None:
-            rig.set_active(False)
-        keys.unmute_after_solve(obj)
         self.obj = obj
         self.bones = found = find_bones(obj)
         self.messages = list(found.messages)
@@ -289,6 +285,7 @@ class PrepJob(Job):
         self.basis = {name: np.empty((count, 4, 4)) for name in based}
         self.index = 0
         self.started = time.perf_counter()
+        end_preview(settings, rig)
         self.temp = Temp(context, (obj,), keys.ALL_ROLES, settings.bake_hide_meshes)
 
     def step(self, context):

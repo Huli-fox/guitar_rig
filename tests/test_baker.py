@@ -177,6 +177,165 @@ class BakeVRoidTest(BakeTest):
         self.assertTrue(refine.use_fake_user)
         self.assertNotIn("GTR_ROOT_GuitarRefine", bpy.data.actions)
 
+    def test_rebake_keeps_duplicate_refines_and_user_track_above_guitar(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        tracks = self.root.animation_data.nla_tracks
+        first = tracks[-1]
+        first.mute = True
+        corrections = keys.new_action('Corrections', keys.REFINE)
+        channels = keys.Channels(corrections, self.root)
+        keys.write(channels.new('location', 0, 'Transform'), [1, 8], [0.01, 0.02])
+        second = tracks.new()
+        second.name = first.name
+        second.strips.new('Corrections', 1, corrections).blend_type = 'COMBINE'
+        manual = tracks.new()
+        manual.strips.new('Manual', 1, bpy.data.actions.new('Manual'))
+        expected = [(track.strips[0].action, track.mute) for track in list(tracks)[1:]]
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        self.assertEqual(tracks[0].strips[0].action.get(keys.TAG), keys.GUITAR)
+        self.assertEqual([(track.strips[0].action, track.mute) for track in list(tracks)[1:]], expected)
+
+    def test_preview_restores_only_the_refine_it_muted(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        tracks = self.obj.animation_data.nla_tracks
+        first = tracks[-1]
+        first.mute = True
+        second = tracks.new()
+        second.name = first.name
+        second.strips.new('Corrections', 1, first.strips[0].action)
+        solver.solve(bpy.context, self.rig)
+        self.assertTrue(first.mute and second.mute)
+        build.deactivate(self.settings)
+        self.assertEqual((first.mute, second.mute), (True, False))
+
+    def test_preview_restores_duplicate_refine_after_lower_track_removed(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        tracks = self.obj.animation_data.nla_tracks
+        lower = tracks.new(prev=tracks['GuitarBake'])
+        first = tracks['GuitarRefine']
+        second = tracks.new()
+        second.name = first.name
+        second.strips.new('Other corrections', 1, first.strips[0].action)
+        second.mute = True
+        self.assertEqual(bpy.ops.gtr.solve_frame(), {'FINISHED'})
+        self.assertTrue(first.mute and second.mute)
+        tracks.remove(lower)
+        self.assertEqual(bpy.ops.gtr.clear_solve(), {'FINISHED'})
+        self.assertEqual((first.mute, second.mute), (False, True))
+
+    def test_clear_solve_after_renaming_bake_strip(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        track, strip = keys.bake_strips(self.obj)[keys.ARM]
+        self.assertEqual(bpy.ops.gtr.solve_frame(), {'FINISHED'})
+        self.assertTrue(track.mute)
+        strip.name = 'Renamed take'
+        self.assertEqual(bpy.ops.gtr.clear_solve(), {'FINISHED'})
+        self.assertFalse(track.mute)
+        self.assertNotIn(keys.SOLVE_MUTED_PROP, self.obj)
+
+    def test_frame_change_after_renaming_refine_action(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        track, strip = keys.bake_strips(self.obj)[keys.REFINE]
+        self.assertEqual(bpy.ops.gtr.solve_frame(), {'FINISHED'})
+        self.assertTrue(track.mute)
+        strip.action.name = 'Renamed corrections'
+        self.scene.frame_set(2)
+        self.assertFalse(track.mute)
+        self.assertNotIn(keys.SOLVE_MUTED_PROP, self.obj)
+
+    def test_rebake_with_multiple_strips_sharing_actions(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        owners = [(self.obj, keys.ARM), (self.root, keys.GUITAR)]
+        previous = set()
+        for owner, role in owners:
+            track, strip = keys.bake_strips(owner)[role]
+            previous.add(strip.action.session_uid)
+            track.strips.new('Repeat', 20, strip.action)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        self.assertTrue(previous.isdisjoint(action.session_uid for action in bpy.data.actions))
+        for owner, role in owners:
+            track, strip = keys.bake_strips(owner)[role]
+            self.assertEqual(len(track.strips), 1)
+            self.assertEqual(tuple(strip.action.frame_range), (1.0, 8.0))
+
+    def test_cancel_ignores_a_replacement_user_track(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        tracks = self.obj.animation_data.nla_tracks
+        manual = bpy.data.actions.new('Manual')
+        job = baker.BakeJob(bpy.context, self.rig)
+        tracks.remove(tracks['GuitarRefine'])
+        replacement = tracks.new()
+        replacement.name = 'User track'
+        replacement.strips.new('Manual', 1, manual)
+        replacement.mute = True
+        job.cancel(bpy.context)
+        self.assertTrue(replacement.mute)
+        self.assertFalse(tracks['GuitarBake'].mute)
+
+    def test_cancel_ignores_a_replaced_action_on_the_same_strip(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        track, strip = keys.bake_strips(self.obj)[keys.REFINE]
+        job = baker.BakeJob(bpy.context, self.rig)
+        strip.action = bpy.data.actions.new('Manual')
+        job.cancel(bpy.context)
+        self.assertTrue(track.mute)
+        self.assertFalse(keys.bake_strips(self.obj)[keys.ARM][0].mute)
+
+    def _mix_bake_and_refine(self, owner, role):
+        layers = keys.bake_strips(owner)
+        track = layers[role][0]
+        refine, strip = layers[keys.REFINE]
+        action = strip.action
+        channels = keys.Channels(action, owner)
+        keys.write(channels.new('location', 0, 'Transform'), [1, 8], [0.01, 0.02])
+        owner.animation_data.nla_tracks.remove(refine)
+        track.strips.new('Corrections', 20, action).blend_type = 'COMBINE'
+        return action
+
+    def test_rebake_rejects_mixed_arm_track(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        action = self._mix_bake_and_refine(self.obj, keys.ARM)
+        before = set(bpy.data.actions)
+        with self.assertRaisesRegex(RuntimeError, 'GuitarBake.*separate'):
+            bpy.ops.gtr.bake()
+        self.assertEqual(set(bpy.data.actions), before)
+        self.assertEqual(keys.bake_strips(self.obj)[keys.REFINE][1].action, action)
+        self.assertEqual(action.users, 1)
+
+    def test_rebake_rejects_mixed_bottom_guitar_track_before_writing_either_owner(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        action = self._mix_bake_and_refine(self.root, keys.GUITAR)
+        before = set(bpy.data.actions)
+        with self.assertRaisesRegex(RuntimeError, 'GuitarBake.*separate'):
+            bpy.ops.gtr.bake()
+        self.assertEqual(set(bpy.data.actions), before)
+        self.assertEqual(keys.bake_strips(self.root)[keys.REFINE][1].action, action)
+        self.assertEqual(action.users, 1)
+
+    def test_bake_rechecks_both_owners_if_track_changes_during_sampling(self):
+        animate(self.obj, self.root)
+        self.assertEqual(bpy.ops.gtr.bake(), {'FINISHED'})
+        before = set(bpy.data.actions)
+        job = baker.BakeJob(bpy.context, self.rig)
+        job.step(bpy.context)
+        action = self._mix_bake_and_refine(self.root, keys.GUITAR)
+        with self.assertRaisesRegex(baker.BakeError, 'GuitarBake.*separate'):
+            job.run(bpy.context)
+        self.assertEqual(set(bpy.data.actions), before)
+        self.assertEqual(keys.bake_strips(self.root)[keys.REFINE][1].action, action)
+        for owner in (self.obj, self.root):
+            self.assertFalse(any(track.mute for track in owner.animation_data.nla_tracks))
+
     def test_remove_bake_restores(self):
         animate(self.obj, self.root)
         source = self.obj.animation_data.action
