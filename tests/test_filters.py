@@ -7,6 +7,7 @@ import numpy as np
 from mathutils import Quaternion, Vector
 
 from guitar_rig.core import collider, filters, ik, magnets, solver
+from guitar_rig.core.solve import contact
 from guitar_rig.core.mathx import rotation_angle
 
 
@@ -241,7 +242,7 @@ class ClampOutTest(unittest.TestCase):
 
     def test_contact_target_stops_on_the_way_where_the_turns_do_not_meet(self):
         settings, solid, reach, before, move = self.contact_scene()
-        with mock.patch.object(solver, "CONTACT_ROUNDS", 1):
+        with mock.patch.object(contact, "CONTACT_ROUNDS", 1):
             target, was_clamped, acted = solver.contact_target(settings, solid, before, move, reach, 1e-6)
         self.assertTrue(was_clamped)
         self.assertEqual(set(acted), {3})                       # what the target would cross next

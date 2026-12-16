@@ -14,6 +14,7 @@ import numpy as np
 from mathutils import Matrix
 
 EULER_ORDERS = ('XYZ', 'XZY', 'YXZ', 'YZX', 'ZXY', 'ZYX')
+ROTATION_TOLERANCE = 1e-6
 
 
 def as_matrices(value, frames=None):

@@ -22,7 +22,8 @@ DYNAMIC = {
     "core/guitar_frame.py": {"cue"},                                    # guitar_frame.CUE_TITLES
     "core/presets.py": {"preset.name", "preset.description", "note"},   # the bundled preset files
     "i18n/messages.py": {"value['message']"},                           # templates of a stored report
-    "ops/bake.py": {"self.bl_label", "name", "text", "diagnostics.METRIC_BY_ID[self.metric][1]"},  # RNA; METRICS
+    "ops/bake.py": {"name", "text", "diagnostics.METRIC_BY_ID[self.metric][1]"},
+    "ops/job.py": {"self.bl_label"},
     "ops/guitar.py": {"role.label"},                                    # landmarks.ROLES
     "ui/panels.py": {"role.label", "diagnostics.METRIC_BY_ID[metric][1]"},
 }
@@ -31,7 +32,8 @@ DYNAMIC = {
 def calls():
     """(relative path, call node, called name) of every call in the translated sources."""
     for folder in FOLDERS:
-        for path in sorted((ROOT / folder).glob("*.py")):
+        paths = (ROOT / folder).glob("*.py") if folder == "i18n" else (ROOT / folder).rglob("*.py")
+        for path in sorted(paths):
             rel = path.relative_to(ROOT).as_posix()
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 if isinstance(node, ast.Call):

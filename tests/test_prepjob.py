@@ -186,6 +186,16 @@ class PrepTest(unittest.TestCase):
         np.testing.assert_allclose(tuple(twist.rotation_quaternion), static, atol=1e-6)
         self.assertNotIn("MMD_GuitarPrep", bpy.data.actions)
 
+    def test_reprep_with_multiple_strips_sharing_an_action(self):
+        perform(self.obj)
+        self.assertEqual(bpy.ops.gtr.apply_prep(), {'FINISHED'})
+        track, strip = keys.bake_strips(self.obj)[keys.PREP]
+        previous = strip.action.session_uid
+        track.strips.new('Repeat', 80, strip.action)
+        self.assertEqual(bpy.ops.gtr.apply_prep(), {'FINISHED'})
+        self.assertNotIn(previous, {action.session_uid for action in bpy.data.actions})
+        self.assertEqual(len(keys.bake_strips(self.obj)[keys.PREP][0].strips), 1)
+
     def test_reads_the_original_mocap(self):
         """Applying again reads the mocap without the prep: the strengths do not compound."""
         perform(self.obj)

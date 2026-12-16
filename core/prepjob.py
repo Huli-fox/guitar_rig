@@ -21,34 +21,29 @@ they are. The GuitarPrep action keys, one per frame, only the channels that chan
 keys.place_prep puts it into the NLA under the bake. The bones it keys have their static values recorded first
 (keys.record_static): MMD's 手捩, which the mocap does not animate, gets its value back when the layer is muted.
 
-Bones are found by their MMD Japanese names: mmd_tools' name_j, the bone's own name, or mmd_tools' renaming
-("手首.R") undone. The arm chains are the bone map's. The fretting hand is the left one (solver.FRET_SIDE).
+The arm chains are the bone map's. hand.py resolves the MMD controls and pick points independently of
+the calibrated fingertips used by the magnets.
 """
 
 import math
-import re
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
-import bpy
 import numpy as np
 
-from ..i18n import mark, msg
-from . import bake, baker, bonemap, calibrate, keys, prep, solver
+from ..i18n import msg
+from . import bake, bonemap, calibrate, hand, keys, layer_inputs, prep
 from .bonemap import SIDES
+from .hand import FRET_FINGERS, FRET_SIDE, PICK_SIDE, PICK_TIPS, SIDE_NAMES
+from .jobs import Job, JobError, Temp, check_layers, end_preview, format_frames, frame_range, scene_fps
+from .keys import rotation_path, write_channels
+from .writes import LayerWrite
 
 CONTEXT_S = 1.5             # seconds of mocap sampled beyond each end of the bake range, but not keyed
 REPORT_CUTOFF = 1.0         # Hz: the report measures the motion above this
 SETTINGS_PROP = "gtr_prep_settings"     # on the prep action: the settings it was made with
 RANGE_PROP = "gtr_prep_range"           # on the prep action: [first, last] keyed frame
-FRET_SIDE = solver.FRET_SIDE
-PICK_SIDE = 'R' if FRET_SIDE == 'L' else 'L'
-SIDE_PREFIX = {'L': "左", 'R': "右"}
-# (finger id, MMD name, joint digits), thumb first. MMD's thumb has 親指０ (on newer models) to 親指２.
-FINGERS = (('THUMB', "親指", "０１２"), ('INDEX', "人指", "１２３"), ('MIDDLE', "中指", "１２３"),
-           ('RING', "薬指", "１２３"), ('LITTLE', "小指", "１２３"))
-FRET_FINGERS = ('INDEX', 'MIDDLE', 'RING', 'LITTLE')    # the fretting thumb holds the neck: no snap
-PICK_TIPS = ('THUMB', 'INDEX')          # the pick point is midway between these fingertips
 TWIST_NAME = "手捩"
 LOCATION_TOLERANCE = 1e-6               # armature units: a bone moved less than this is not keyed
 SETTING_NAMES = ("intensity", "range_wrist", "range_fingers", "range_cutoff", "snap_strokes", "snap_fingers",
@@ -57,27 +52,11 @@ SETTING_NAMES = ("intensity", "range_wrist", "range_fingers", "range_cutoff", "s
 NOT_MMD = msg("Prep supports MMD models (MMD Tools) in this version")
 
 
-class PrepError(baker.BakeError):
+class PrepError(JobError):
     """The scene is not ready for the prep."""
 
 
 # Bones ---------------------------------------------------------------------------------------------------------
-
-_SUFFIX = re.compile(r"^(.+)[._]([LR])$")
-
-
-def mmd_names(obj):
-    """{normalised MMD Japanese name: bone name} for the armature `obj`."""
-    names_j = bonemap.read_mmd_names(obj)
-    index = {}
-    for bone in obj.data.bones:
-        match = _SUFFIX.match(bone.name)
-        unsuffixed = SIDE_PREFIX[match.group(2)] + match.group(1) if match else None
-        for name in (names_j.get(bone.name), bone.name, unsuffixed):
-            if name:
-                index.setdefault(bonemap.normalize(name), bone.name)
-    return index
-
 
 @dataclass
 class Arm:
@@ -118,55 +97,40 @@ def find_bones(obj):
     """The Bones of the armature `obj`; raises PrepError if they are not there."""
     bone_map = obj.gtr_char.bone_map
     bones = obj.data.bones
-    index = mmd_names(obj)
+    mapping = bonemap.mapping_from(bone_map)
+    names = hand.MMDNames(obj)
     messages = []
-
-    def mmd(side, name):
-        return index.get(bonemap.normalize(SIDE_PREFIX[side] + name))
 
     if not bone_map.chest or bones.get(bone_map.chest) is None:
         raise PrepError(msg("The chest bone is not mapped, or not in the armature."))
     arms, forearms, fingers, tips = {}, {}, {}, {}
     for side in SIDES:
-        upper, forearm, hand = (getattr(bone_map, f"{kind}_{side}") for kind in ("upper_arm", "forearm", "hand"))
-        path = _path(bones, upper, hand) if upper and hand else None
+        resolved = hand.resolve(bones, mapping, side, names)
+        upper, forearm = mapping[f"upper_arm_{side}"], mapping[f"forearm_{side}"]
+        path = _path(bones, upper, resolved.wrist) if upper and resolved.wrist else None
         if path is None or forearm not in path:
             raise PrepError(msg(
                 "The {side} arm's bones are not mapped as a chain: check the bone map.",
-                side=solver.SIDE_NAMES[side]))
+                side=SIDE_NAMES[side]))
         between = path[path.index(forearm) + 1:-1]
-        named = mmd(side, TWIST_NAME)
+        named = names.lookup(side, TWIST_NAME)
         twist = named if named in between else (between[-1] if between else None)
         arms[side], forearms[side] = Arm(path, twist), forearm
-        found = {}
-        for finger, name, digits in FINGERS:
-            joints = [mmd(side, name + digit) for digit in digits]
-            joints = [joint for joint in joints if joint is not None]
-            if len(joints) >= 2:
-                found[finger] = joints
-        fingers[side] = found
-        side_tips = {}
-        for finger in PICK_TIPS:
-            tip = mmd(side, FINGERS[[f for f, _, _ in FINGERS].index(finger)][1] + "先")
-            if tip is not None:
-                side_tips[finger] = (tip, (0.0, 0.0, 0.0))
-            elif finger in found:
-                distal = bones[found[finger][-1]]
-                side_tips[finger] = (distal.name, (0.0, distal.length, 0.0))
-        tips[side] = side_tips
+        fingers[side] = resolved.prep_chains()
+        tips[side] = resolved.pick_points()
     if not any(finger in fingers[FRET_SIDE] for finger in FRET_FINGERS):
         raise PrepError(msg(
             '{requirement}: no MMD finger bones (人指１…) were found on the {side} hand.',
-            requirement=NOT_MMD, side=solver.SIDE_NAMES[FRET_SIDE]))
+            requirement=NOT_MMD, side=SIDE_NAMES[FRET_SIDE]))
     for side in SIDES:
         if arms[side].twist is None:
             messages.append(('WARNING', msg(
                 'No twist bone between the {side} forearm and hand: Roll is off there.',
-                side=solver.SIDE_NAMES[side])))
+                side=SIDE_NAMES[side])))
     if len(tips[PICK_SIDE]) < len(PICK_TIPS):
         messages.append(('WARNING', msg(
             'The {side} thumb or index finger is missing: Swing is off.',
-            side=solver.SIDE_NAMES[PICK_SIDE])))
+            side=SIDE_NAMES[PICK_SIDE])))
     return Bones(bone_map.chest, forearms, arms, fingers, tips, messages)
 
 
@@ -226,21 +190,14 @@ def status(settings):
         if any(name not in stored or abs(float(stored[name]) - float(value)) > 1e-6
                for name, value in current.items()):
             messages.append(('INFO', msg("The settings changed since the prep was applied: Apply Prep again.")))
-        first, last = action.get(RANGE_PROP, (0, -1))
-        start, end = baker.frame_range(settings.id_data)
-        if start < first or end > last:
-            messages.append(('WARNING', msg(
-                'The prep covers frames {first}-{last} only, and the bake range is {start}-{end}: Apply Prep '
-                'again.',
-                first=first, last=last, start=start, end=end)))
+        context = action.get(layer_inputs.INPUTS_PROP)
+        if context is not None and context != layer_inputs.prep_context(settings):
+            messages.append(('INFO', msg('The frame rate, interpolation or arm mapping changed: Apply Prep again.')))
+        messages.extend(layer_inputs.prep_coverage(settings))
         if is_muted(obj):
             messages.append(('INFO', msg("Showing the original mocap: the GuitarPrep layer is muted.")))
     found = keys.bake_strips(obj).get(keys.ARM) if obj is not None else None
-    if found is not None and int(found[1].action.get(keys.PREP_SERIAL_PROP, 0)) != keys.prep_serial(obj):
-        text = (mark('The bake was made before this prep: bake again.') if action is not None else
-                mark('The bake was made from a prep that has been removed: bake again.'))
-        messages.append(('WARNING', text))
-    return messages
+    return messages + layer_inputs.prep_warning(settings, found[1].action if found else None)
 
 
 # Apply ---------------------------------------------------------------------------------------------------------
@@ -280,7 +237,7 @@ def _in_chest(chest, points):
     return np.einsum("nij,nj->ni", inverse[:, :3, :3], points) + inverse[:, :3, 3]
 
 
-class PrepJob(baker.Job):
+class PrepJob(Job):
     """Apply Prep to the scene's character (see the module notes). Raises PrepError when the scene is not ready;
     from then on the scene is in the job's hands until `finish` or `cancel`."""
 
@@ -292,23 +249,21 @@ class PrepJob(baker.Job):
             raise PrepError(msg("Pick the character first."))
         if calibrate.load(obj.gtr_char.calibration) is None:
             raise PrepError(msg("Calibrate the character first."))
-        options = settings.prep
+        self.options = options = SimpleNamespace(**snapshot(settings.prep))
         self.strengths = Strengths.of(options)
         if self.strengths.neutral(options.roll_to_twist):
             raise PrepError(msg(
                 'Every tool is off (Intensity 0, or each strength neutral): there is nothing to apply.'))
-        baker._check_tweak((obj,))
-        settings.solve_active = False
-        if rig is not None:
-            rig.set_active(False)
-        keys.unmute_after_solve(obj)
+        check_layers((obj,), keys.ALL_ROLES, PrepError, lift_roles=keys.ROLES)
         self.obj = obj
         self.bones = found = find_bones(obj)
         self.messages = list(found.messages)
-        self.start, self.end = baker.frame_range(scene)
+        self.start, self.end = frame_range(scene)
         if self.end < self.start:
             raise PrepError(msg("The frame range is empty."))
-        self.fps = solver.scene_fps(scene)
+        self.fps = scene_fps(scene)
+        self.inputs = layer_inputs.prep_context(settings)
+        self.interpolation = settings.bake_interpolation
         margin = int(round(CONTEXT_S * self.fps))
         first = min(self.start, max(scene.frame_start, self.start - margin))
         last = max(self.end, min(scene.frame_end, self.end + margin))
@@ -326,7 +281,8 @@ class PrepJob(baker.Job):
         self.basis = {name: np.empty((count, 4, 4)) for name in based}
         self.index = 0
         self.started = time.perf_counter()
-        self.temp = baker.Temp(context, (obj,), keys.ALL_ROLES, settings.bake_hide_meshes)
+        end_preview(settings, rig)
+        self.temp = Temp(context, (obj,), keys.ALL_ROLES, settings.bake_hide_meshes)
 
     def step(self, context):
         i = self.index
@@ -346,7 +302,7 @@ class PrepJob(baker.Job):
     def finish(self, context):
         scene = context.scene
         settings = scene.gtr
-        options = settings.prep
+        options = self.options
         obj = self.obj
         found = self.bones
         strengths = self.strengths
@@ -387,20 +343,21 @@ class PrepJob(baker.Job):
             rotations[name] = prep.to_matrices(q[self.keyed])
 
         report = self._report(context, arm_poses, finger_quats, clamped, moves, stats)
-        self._write(context, rotations, locations)
-        self.temp.restore()
-        elapsed = max(time.perf_counter() - self.started, 1e-9)
-        count = len(range(self.start, self.end + 1))
-        lines = [('INFO', msg(
-            'Prepped frames {start}-{end} ({count} frames) in {elapsed:.1f} s: '
-            '{bones} bones keyed on the GuitarPrep layer.',
-            start=self.start, end=self.end, count=count, elapsed=elapsed,
-            bones=len(set(rotations) | set(locations))))]
-        lines += report + self.messages
-        if keys.has_bake(obj):
-            lines.append(('WARNING', msg("The bake still holds the arms solved from the mocap before this prep: bake "
-                                     "again.")))
-        options.report = calibrate.format_messages(lines)
+        with LayerWrite(scene, PrepError) as batch:
+            self._write(context, rotations, locations, batch)
+            elapsed = max(time.perf_counter() - self.started, 1e-9)
+            count = len(range(self.start, self.end + 1))
+            lines = [('INFO', msg(
+                'Prepped frames {start}-{end} ({count} frames) in {elapsed:.1f} s: '
+                '{bones} bones keyed on the GuitarPrep layer.',
+                start=self.start, end=self.end, count=count, elapsed=elapsed,
+                bones=len(set(rotations) | set(locations))))]
+            lines += report + self.messages
+            if keys.has_bake(obj):
+                lines.append(('WARNING', msg("The bake still holds the arms solved from the mocap before this prep: "
+                                             "bake again.")))
+            batch.set(settings.prep, 'report', calibrate.format_messages(lines))
+            self.temp.restore()
         return lines
 
     def _picking_hand(self, poses, options, strengths, stats):
@@ -471,7 +428,7 @@ class PrepJob(baker.Job):
             self.messages.append(('INFO', msg(
                 "The {side} twist bone's fixed axis is {angle:.0f}° off the forearm: Roll turns it about the "
                 'forearm.',
-                side=solver.SIDE_NAMES[side], angle=angle)))
+                side=SIDE_NAMES[side], angle=angle)))
 
     def _arm_keys(self, side, poses, rotations, locations):
         """Basis rotations (and locations, if they moved) of the arm bones whose pose changed."""
@@ -481,42 +438,38 @@ class PrepJob(baker.Job):
         for name in poses:
             loc, rot, _ = bake.decompose(new[name])
             old_loc, old_rot, _ = bake.decompose(old[name])
-            if np.abs(rot - old_rot).max() > baker.ROTATION_TOLERANCE:
+            if np.abs(rot - old_rot).max() > bake.ROTATION_TOLERANCE:
                 rotations[name] = rot[self.keyed]
             if np.abs(loc - old_loc).max() > LOCATION_TOLERANCE:
                 locations[name] = loc[self.keyed]
 
     # Writing -------------------------------------------------------------------------------------------------
 
-    def _write(self, context, rotations, locations):
+    def _write(self, context, rotations, locations, batch):
         """Key the GuitarPrep action and put it into the NLA."""
         settings = context.scene.gtr
         obj = self.obj
+        check_layers((obj,), keys.ALL_ROLES, PrepError, lift_roles=keys.ROLES)
         frames = np.arange(self.start, self.end + 1, dtype=np.float64)
-        interpolation = settings.bake_interpolation
-        action = keys.new_action(f"{obj.name}_GuitarPrep", keys.PREP)
+        interpolation = self.interpolation
+        action = keys.new_action(f"{obj.name}_GuitarPrep", keys.PREP, batch)
         channels = keys.Channels(action, obj)
         for name in bake.parent_first(obj.data.bones, set(rotations) | set(locations)):
             pbone = obj.pose.bones[name]
             if name in rotations:
                 mode = pbone.rotation_mode
-                baker.write_channels(channels, pbone.path_from_id(baker.rotation_path(mode)),
-                                     bake.rotation_channels(rotations[name], mode), frames, name, interpolation)
+                write_channels(channels, pbone.path_from_id(rotation_path(mode)),
+                               bake.rotation_channels(rotations[name], mode), frames, name, interpolation)
             if name in locations:
-                baker.write_channels(channels, pbone.path_from_id("location"), locations[name], frames, name,
-                                     interpolation)
-        settings.prep.serial += 1
+                write_channels(channels, pbone.path_from_id("location"), locations[name], frames, name, interpolation)
+        batch.set(settings.prep, 'serial', settings.prep.serial + 1)
         action[keys.PREP_SERIAL_PROP] = settings.prep.serial
-        action[SETTINGS_PROP] = snapshot(settings.prep)
+        action[SETTINGS_PROP] = vars(self.options)
+        action[layer_inputs.INPUTS_PROP] = self.inputs
         action[RANGE_PROP] = [self.start, self.end]
-        keys.record_static(obj, set(rotations) | set(locations))
+        keys.record_static(batch, obj, keys.static_values(obj, set(rotations) | set(locations)))
         self.temp.unmute()
-        strip, old = keys.place_prep(obj, action, channels.slot, self.start)
-        for item in old:
-            if item.users == 0:
-                bpy.data.actions.remove(item)
-        action.name = f"{obj.name}_GuitarPrep"
-        strip.name = action.name
+        keys.place_prep(obj, action, channels.slot, self.start, batch)
 
     # Report --------------------------------------------------------------------------------------------------
 
@@ -528,7 +481,7 @@ class PrepJob(baker.Job):
         lines = []
         arm, poses = found.arms[PICK_SIDE], arm_poses[PICK_SIDE]
         chest = self.poses[found.chest][keyed]
-        name = solver.SIDE_NAMES[PICK_SIDE]
+        name = SIDE_NAMES[PICK_SIDE]
         before = prep.travel(_in_chest(chest, self.poses[arm.hand][keyed, :3, 3]), cutoff, fps)
         after = prep.travel(_in_chest(chest, poses[arm.hand][keyed, :3, 3]), cutoff, fps)
         text = (msg(
@@ -562,13 +515,13 @@ class PrepJob(baker.Job):
                 'The {name} elbow was too straight to swing on {count} frames ({frames}): only '
                 'the shoulder turned.',
                 name=name, count=len(swing['straight']),
-                frames=baker._fmt_frames(list(swing['straight'])))))
+                frames=format_frames(list(swing['straight'])))))
         for side, roll in stats.get("roll", {}).items():
             if len(roll):
                 lines.append(('INFO', msg(
                     'Roll: the {side} twist bone turns {low:.0f}° to {high:.0f}° (1st to 99th percentile); '
                     'the hand keeps its pose.',
-                    side=solver.SIDE_NAMES[side], low=np.percentile(roll, 1), high=np.percentile(roll, 99))))
+                    side=SIDE_NAMES[side], low=np.percentile(roll, 1), high=np.percentile(roll, 99))))
         fret = [(finger, joints) for finger, joints in found.fingers[FRET_SIDE].items()
                 if finger in FRET_FINGERS and joints[0] in finger_quats]
         if fret:
@@ -580,7 +533,7 @@ class PrepJob(baker.Job):
                 lines.append(('INFO', msg(
                     "The {side} fingers' presses and releases: {before:.0f} → {after:.0f} frames from 10 % to "
                     '90 % (median of {count}); {moves} moves snapped.',
-                    side=solver.SIDE_NAMES[FRET_SIDE], before=np.median(times[0]), after=np.median(times[1]),
+                    side=SIDE_NAMES[FRET_SIDE], before=np.median(times[0]), after=np.median(times[1]),
                     count=len(times[0]), moves=moves.get(FRET_SIDE, 0))))
         if PICK_SIDE in moves:
             lines.append(('INFO', msg(
@@ -590,29 +543,28 @@ class PrepJob(baker.Job):
         if len(hit):
             lines.append(('INFO', msg(
                 'The joint clamp held the {side} fingers on {hit_count} frames ({frames}).',
-                side=solver.SIDE_NAMES[FRET_SIDE], hit_count=len(hit),
-                frames=baker._fmt_frames([int(f) for f in hit]))))
+                side=SIDE_NAMES[FRET_SIDE], hit_count=len(hit),
+                frames=format_frames([int(frame) for frame in hit]))))
         return lines
 
 
 # Remove and show -----------------------------------------------------------------------------------------------
 
-def remove(context):
+def remove(context, rig=None):
     """Remove the prep layer from the scene's character; the bake stays. Returns messages."""
     scene = context.scene
     settings = scene.gtr
     obj = settings.armature
-    removed = 0
-    for action in keys.remove_prep(obj):
-        if action.users == 0:
-            bpy.data.actions.remove(action)
-            removed += 1
-    scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
-    messages = [('INFO', msg('Removed the prep. Actions removed: {count}.', count=removed))]
-    found = keys.bake_strips(obj).get(keys.ARM)
-    if found is not None and found[1].action.get(keys.PREP_SERIAL_PROP, 0):
-        messages.append(('WARNING', msg("The bake was made from a prep: bake again.")))
-    settings.prep.report = calibrate.format_messages(messages)
+    check_layers((obj,), (keys.PREP,), PrepError)
+    end_preview(settings, rig)
+    with LayerWrite(scene, PrepError) as batch:
+        keys.remove_prep(obj, batch)
+        messages = [('INFO', msg('Removed the prep. Actions removed: {count}.', count=batch.removed_count()))]
+        found = keys.bake_strips(obj).get(keys.ARM)
+        if found is not None and found[1].action.get(keys.PREP_SERIAL_PROP, 0):
+            messages.append(('WARNING', msg("The bake was made from a prep: bake again.")))
+        batch.set(settings.prep, 'report', calibrate.format_messages(messages))
+        scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
     return messages
 
 

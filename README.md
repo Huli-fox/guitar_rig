@@ -120,6 +120,20 @@ The solve and the bake read the GuitarPrep layer as the mocap. If you apply Prep
    - strum accents and contacts.
 5. **Remove Bake** (the trash icon) puts back everything the bake changed. Refine actions that hold keys are kept.
 
+The **Bake** panel warns when the current settings differ from the bake, for example after moving a
+landmark, changing a mode range or reapplying Prep. It also checks that the arm and guitar layers came
+from the same bake. Changing Prep settings alone leaves the applied motion in place: **Apply Prep**
+first, then **Bake**. If you used **Show Original** for comparison, restore the desired Prep state first.
+When you move or split Prep strips, the panels list missing frames based on the NLA playback range
+and extrapolation. A strip entirely outside the bake range with no hold is not a bake input.
+On Blender 4.4 and later, a new bake also records the Action slots of the active Prep strips and
+both Bake strips. Switching slots can change the motion even when the Action name stays the same.
+
+These warnings leave your keys alone. Smooth and Re-clamp edit the existing bake and do not clear a
+warning. After a new bake, repeat any post-processing you want and check your Refine corrections.
+Older bakes start tracking inputs the next time you bake. The panel does not scan source keyframes,
+drivers or constraints for edits; after changing them, reapply Prep if used and bake again.
+
 ## What the bake writes
 
 On both the character and `GTR_ROOT`, from the bottom of the NLA up:
@@ -127,6 +141,31 @@ On both the character and `GTR_ROOT`, from the bottom of the NLA up:
 - **GuitarPrep** (the character only, after Apply Prep): the touched-up channels, with blend Replace and one key per frame over the bake range;
 - **GuitarBake**: the solved arm chains, or the guitar, with blend Replace and one key per frame;
 - **GuitarRefine**: an empty Combine layer for your corrections. A re-bake replaces only GuitarBake, so your refine work survives.
+
+Keep each layer on its own track. Multiple strips from the same layer can share a track and an Action.
+If you add a strip from another layer or a hand-made Action, GuitarRig stops before replacing or removing
+the mixed track. It identifies the layer by the Action, so renaming a track does not change its role.
+When the last layer is removed, the source stays in the NLA if it was retimed, has animated influence
+or would override an enabled track above it. A constant Action influence is preserved on push-down.
+
+Enable NLA evaluation and turn off Solo on the affected objects before **Bake** or **Apply Prep**.
+GuitarRig never turns NLA evaluation back on for you. Keep all GuitarPrep tracks below GuitarBake,
+and all GuitarRefine tracks above it. On replacement, manual tracks stay on the same side of the
+generated layer. If two tracks being replaced straddle a manual track, group them together first.
+
+If a new layer must go under the bottom track, Blender may require GuitarRig to recreate the tracks
+above it. Manual fades and trimmed playback ranges are preserved. If moving a track would lose strip
+animation or modifiers or reorder your own tracks, put an empty track below the bottom layer in the
+NLA Editor and retry.
+
+During a re-bake, GuitarRig keeps the old tracks until both the character and the guitar have been
+written and checked. If writing or checking fails, the previous bake and its diagnostics are restored.
+Playback checks both the new strips and the originals before removing anything.
+
+Smooth and Re-clamp edit only the bound Bake slots. If a slot is empty or unassigned, restore the
+original slot or bake again. **Smooth Correction** and **Re-clamp** need the arm strip to play at its
+original time: undo any shift, scaling, repeat or reverse before sampling. If a Bake strip's timing,
+mute state, Action or slot changes during sampling, the operation stops before editing either Action.
 
 The arm channels:
 - The three mapped bones of each arm (upper arm, forearm, hand) always get rotation keys, in each bone's own rotation mode.
@@ -279,6 +318,7 @@ The diagnostics describe the solve, not later Smooth or Re-clamp passes. Remove 
 | Symptom | What to check |
 |---|---|
 | "The IK misses its target" | IK locks, limits or stretch on the arm bones, or a chain that does not reach |
+| "NLA track … mixes … with other strips" | In the NLA Editor, move other strips off the named track. Keep GuitarPrep below GuitarBake and GuitarRefine above it, then retry. |
 | "Played back, the bake is … mm from the solve" | Constraints, drivers or NLA tracks acting on top of the baked arm bones or `GTR_ROOT` |
 | The guitar wobbles between iterations | Lower **Relax**, or raise **Iterations** (Solve > Options) |
 | "The neck aim was limited … the fretting wrist moved … to the neck instead" | The fretting hand was further from the neck than **Max Swing** covers, and the arm made up the rest. Nothing to fix; for a smaller wrist correction check the mount, or raise **Max Swing**. |
@@ -293,6 +333,8 @@ The diagnostics describe the solve, not later Smooth or Re-clamp passes. Remove 
 | The prep's strokes disappear after Smooth | Use Smooth **Correction**, not **Keys** |
 
 ## For developers
+
+See [the modularization plan (中文)](REFACTORING.md) for the task, hand and solver boundaries and the roadmap for score-driven fingering.
 
 GuitarRig supports Blender's native translation system. To add or update a language,
 see [Translating GuitarRig](TRANSLATING.md). Catalogs live in `i18n/locales/`; missing

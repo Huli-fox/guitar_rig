@@ -11,9 +11,8 @@ owner (the armature, GTR_ROOT) a bake leaves, from the bottom up:
     "GuitarBake": the solved channels, blend Replace, nothing outside the bake range,
     "GuitarRefine": an empty action, blend Combine, for the user's corrections (§17).
 The active action is evaluated above every NLA track, so a Replace strip below it would be overridden: the bake
-and the prep push it down first, as the NLA editor's Push Down does, and it is put back once neither is left. A
-re-bake replaces the bake track right under the refine track, which it leaves as it is: it holds the user's work.
-The prep track always sits right above the pushed-down action, so the bake goes above it.
+and the prep push it down first, as the NLA editor's Push Down does, and restore it when safe. A re-bake replaces
+the bake above every prep and below every refine, keeping manual corrections on the same side of the bake.
 
 To read the mocap again (a re-bake, Solve Frame), the add-on's bake tracks are muted (ROLES); the prep track plays
 on, as it is the mocap the solve reads. Apply Prep reads the raw mocap, with every track muted (ALL_ROLES). A
@@ -27,12 +26,9 @@ from contextlib import contextmanager
 import bpy
 import numpy as np
 
-TAG = "gtr_bake"                    # custom property on the add-on's actions: their role
-ARM, GUITAR, REFINE, PREP = 'ARM', 'GUITAR', 'REFINE', 'PREP'
-ROLES = (ARM, GUITAR, REFINE)       # the tracks muted to read the mocap
-BAKED = (ARM, GUITAR)
-ALL_ROLES = ROLES + (PREP,)
-TRACK_NAMES = {ARM: "GuitarBake", GUITAR: "GuitarBake", REFINE: "GuitarRefine", PREP: "GuitarPrep"}
+from .layers import (ALL_ROLES, ARM, BAKED, GUITAR, PREP, REFINE, ROLES, TAG, TRACK_NAMES, bake_strips,
+                     check_placement, checked_tracks, is_ours, our_tracks as _our_tracks, pushed_source, reject_lift)
+
 SOURCE_PROP = "gtr_bake_source"     # on an owner whose active action a bake pushed down: [track, action]
 INTERPOLATION = {'CONSTANT': 0, 'LINEAR': 1, 'BEZIER': 2}
 
@@ -42,12 +38,8 @@ def slotted():
     return "slots" in bpy.types.Action.bl_rna.properties
 
 
-def is_ours(action):
-    return action is not None and action.get(TAG) in ALL_ROLES
-
-
-def new_action(name, role):
-    action = bpy.data.actions.new(name)
+def new_action(name, role, batch=None):
+    action = batch.action(name) if batch is not None else bpy.data.actions.new(name)
     action[TAG] = role
     return action
 
@@ -98,6 +90,16 @@ def fcurves(action):
     return found
 
 
+def bound_curves(action, slot):
+    """Existing channels for the slot of a generated strip. Never create a slot or channelbag on read."""
+    if not slotted():
+        return action.fcurves
+    if slot is None or not action.layers or not action.layers[0].strips:
+        return ()
+    bag = action.layers[0].strips[0].channelbag(slot)
+    return bag.fcurves if bag is not None else ()
+
+
 def write(fcurve, frames, values, interpolation='LINEAR'):
     """Replace the keys of `fcurve` by one per frame."""
     count = len(frames)
@@ -111,6 +113,16 @@ def write(fcurve, frames, values, interpolation='LINEAR'):
     points.foreach_set("co", co)
     points.foreach_set("interpolation", np.full(count, INTERPOLATION[interpolation], dtype=np.int32))
     fcurve.update()
+
+
+def rotation_path(mode):
+    return {'QUATERNION': "rotation_quaternion", 'AXIS_ANGLE': "rotation_axis_angle"}.get(mode, "rotation_euler")
+
+
+def write_channels(channels, data_path, values, frames, group, interpolation):
+    """Key values shaped (frames, components) on one F-curve per component."""
+    for index in range(values.shape[1]):
+        write(channels.new(data_path, index, group), frames, values[:, index], interpolation)
 
 
 def read(fcurve):
@@ -156,9 +168,8 @@ STATIC_PROP = "gtr_bake_static"     # on an owner: {"object": {prop: values}, "b
 TRANSFORM_PROPS = ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale")
 
 
-def record_static(owner, bones=(), transform=False):
-    """Remember the transform values of the pose bones `bones` (and of the owner itself with `transform`) as
-    they are before they are first baked, unless they are remembered already.
+def static_values(owner, bones=(), transform=False):
+    """Capture the original transform values before sampling, without changing the file on cancellation.
 
     Animation writes the values it evaluates into the properties, and a property nothing animates keeps the last
     one. So once a bake has played, a channel that the mocap does not animate holds a baked value: muting or
@@ -173,46 +184,38 @@ def record_static(owner, bones=(), transform=False):
         pbone = owner.pose.bones.get(name)
         if pbone is not None and name not in data["bones"]:
             data["bones"][name] = {prop: list(getattr(pbone, prop)) for prop in TRANSFORM_PROPS}
-    owner[STATIC_PROP] = data
+    return data
 
 
-def apply_static(owner, forget=False):
+def record_static(batch, owner, values):
+    """On rollback reset unkeyed channels too: changing frames alone will not reset them."""
+    batch.remember(owner, STATIC_PROP)
+    owner[STATIC_PROP] = values
+    batch.undo.callback(apply_static, owner)
+
+
+def apply_static(owner, forget=False, batch=None):
     """Put back the values `record_static` remembered; with `forget`, also forget them."""
     stored = owner.get(STATIC_PROP)
     if not stored:
         return
     for prop, values in stored["object"].items():
+        if batch is not None:
+            batch.undo.callback(setattr, owner, prop, tuple(getattr(owner, prop)))
         setattr(owner, prop, values)
     for name, props in stored["bones"].items():
         pbone = owner.pose.bones.get(name) if owner.pose is not None else None
         for prop, values in (props.items() if pbone is not None else ()):
+            if batch is not None:
+                batch.undo.callback(setattr, pbone, prop, tuple(getattr(pbone, prop)))
             setattr(pbone, prop, values)
     if forget:
+        if batch is not None:
+            batch.remember(owner, STATIC_PROP)
         del owner[STATIC_PROP]
 
 
 # NLA -----------------------------------------------------------------------------------------------------------
-
-def _our_tracks(owner):
-    """[(track, roles of the add-on's strips in it)] on `owner`, bottom up."""
-    data = owner.animation_data if owner is not None else None
-    found = []
-    for track in (data.nla_tracks if data is not None else ()):
-        roles = {strip.action[TAG] for strip in track.strips if is_ours(strip.action)}
-        if roles:
-            found.append((track, roles))
-    return found
-
-
-def bake_strips(owner):
-    """{role: (track, strip)} of the add-on's strips on `owner`, the lowest of each role."""
-    found = {}
-    for track, _ in _our_tracks(owner):
-        for strip in track.strips:
-            if is_ours(strip.action) and strip.action[TAG] not in found:
-                found[strip.action[TAG]] = (track, strip)
-    return found
-
 
 def has_bake(owner):
     return any(role in BAKED for role in bake_strips(owner))
@@ -225,16 +228,47 @@ def has_prep(owner):
 PREP_SERIAL_PROP = "gtr_prep_serial"    # on a prep action: its serial; on a bake action: the prep it was baked from
 
 
-def prep_serial(owner, playing=False):
-    """The serial of the owner's prep action, 0 if there is none (or, with `playing`, if its track is muted)."""
-    found = bake_strips(owner).get(PREP) if owner is not None else None
-    if found is None or (playing and found[0].mute):
-        return 0
-    return int(found[1].action.get(PREP_SERIAL_PROP, 0))
+def prep_spans(owner):
+    """Enabled Prep clips and the integer scene frames they can supply, including NLA holds."""
+    data = owner.animation_data if owner is not None else None
+    if data is None or not data.use_nla:
+        return
+    solo = any(track.is_solo for track in data.nla_tracks)
+    for track in data.nla_tracks:
+        if track.mute or (solo and not track.is_solo):
+            continue
+        strips = list(track.strips)
+        for index, strip in enumerate(strips):
+            if strip.mute or strip.action is None or strip.action.get(TAG) != PREP:
+                continue
+            first = math.ceil(strip.frame_start)
+            last = math.floor(strip.frame_end)
+            if index == 0 and strip.extrapolation == 'HOLD':
+                first = -math.inf
+            if strip.extrapolation != 'NOTHING':
+                last = math.ceil(strips[index + 1].frame_start) - 1 if index + 1 < len(strips) else math.inf
+            yield strip, first, last
 
 
-def mute(owners, roles=ROLES):
-    """Mute the add-on's tracks with strips of `roles` on `owners`; returns what `unmute` needs. Muting a bake or
+def playing_preps(owner, frames=None):
+    """Prep clips in evaluation order, optionally restricted to the requested bake range."""
+    for strip, first, last in prep_spans(owner):
+        if frames is None or max(first, frames[0]) <= min(last, frames[1]):
+            yield strip
+
+
+def prep_serial(owner, playing=False, frames=None):
+    """The prep serial, or 0 if absent or excluded from playback when `playing` is requested."""
+    if playing:
+        strip = next(playing_preps(owner, frames), None)
+    else:
+        found = bake_strips(owner).get(PREP)
+        strip = found[1] if found else None
+    return int(strip.action.get(PREP_SERIAL_PROP, 0)) if strip else 0
+
+
+def _mute_tracks(owners, roles):
+    """Keep one identifying strip per muted track. Muting a bake or
     prep track also puts back the static values (record_static), so that the scene plays the source animation.
     Only then: muting a track has the animation evaluated again, which overrides the static values of the
     channels something still animates (a prep layer that plays on, the mocap)."""
@@ -242,8 +276,9 @@ def mute(owners, roles=ROLES):
     for owner in owners:
         muted = False
         for track, found in _our_tracks(owner):
-            if found & set(roles):
-                saved.append((owner.name, track.name, track.mute))
+            if found.intersection(roles):
+                strip = next(item for item in track.strips if is_ours(item.action) and item.action[TAG] in roles)
+                saved.append((owner, track, strip, track.mute))
                 track.mute = True
                 muted = muted or bool(found & {ARM, GUITAR, PREP})
         if muted:
@@ -251,14 +286,40 @@ def mute(owners, roles=ROLES):
     return saved
 
 
-def unmute(saved):
-    """Undo `mute`. Tracks are found again by name: one may have been removed since."""
-    for owner_name, track_name, value in saved:
-        owner = bpy.data.objects.get(owner_name)
-        data = owner.animation_data if owner is not None else None
-        track = data.nla_tracks.get(track_name) if data is not None else None
-        if track is not None:
-            track.mute = value
+def _mute_identity(owner, track, strip, was_muted):
+    return owner, track.as_pointer(), strip.as_pointer(), strip.action.session_uid, strip.action[TAG], was_muted, track
+
+
+def mute(owners, roles=ROLES):
+    """Snapshot live track, strip and Action identities before yielding control to Blender."""
+    return [_mute_identity(*entry) for entry in _mute_tracks(owners, roles)]
+
+
+def _live_mutes(saved, replaced_role=None):
+    """Reacquire the track: Blender can reuse both track and strip addresses after deletion."""
+    for owner, track_id, strip_id, action_uid, role, value, original in saved:
+        try:
+            data = owner.animation_data
+            if role == replaced_role and original.as_pointer() != track_id:
+                continue
+        except ReferenceError:
+            continue
+        if data is None:
+            continue
+        track = next((item for item in data.nla_tracks if item.as_pointer() == track_id), None)
+        if track is None:
+            continue
+        for strip in track.strips:
+            if strip.as_pointer() != strip_id:
+                continue
+            if role == replaced_role or (strip.action is not None and strip.action.session_uid == action_uid):
+                yield owner, track, strip, value
+            break
+
+
+def unmute(saved, *, replaced_role=None):
+    for _, track, _, value in _live_mutes(saved, replaced_role):
+        track.mute = value
 
 
 @contextmanager
@@ -272,29 +333,71 @@ def muted(owners, roles=ROLES):
 
 
 SOLVE_MUTED_PROP = "gtr_solve_muted"    # on an owner: the tracks Solve Frame muted while the rig shows its solve
+_solve_mutes = {}
+
+
+def clear_solve_mutes():
+    """Discard runtime identities when Blender replaces the underlying data."""
+    _solve_mutes.clear()
+
+
+def _save_mute_names(owner, changed):
+    names = [{'name': track.name, 'strip': strip.name, 'action': strip.action.name_full}
+             for _, track, strip, _ in changed]
+    if names:
+        owner[SOLVE_MUTED_PROP] = names
+    elif SOLVE_MUTED_PROP in owner:
+        del owner[SOLVE_MUTED_PROP]
+
+
+def refresh_solve_mutes():
+    """Persist any renames made during the preview without saving transient RNA addresses."""
+    for uid, live in list(_solve_mutes.items()):
+        owner = live[0][0]
+        try:
+            active = owner.session_uid == uid and SOLVE_MUTED_PROP in owner
+        except ReferenceError:
+            active = False
+        if active:
+            _save_mute_names(owner, _live_mutes(live))
+        else:
+            del _solve_mutes[uid]
 
 
 def mute_for_solve(owner):
     """Mute the add-on's tracks on `owner` until `unmute_after_solve`: the solve the rig shows starts its IK from
     the mocap, as a bake does, and Blender's IK result depends on the pose it starts from."""
-    names = [track for _, track, was_muted in mute((owner,)) if not was_muted]
-    if names:
-        owner[SOLVE_MUTED_PROP] = list(set(names) | set(owner.get(SOLVE_MUTED_PROP, ())))
+    unmute_after_solve(owner)
+    changed = [entry for entry in _mute_tracks((owner,), ROLES) if not entry[-1]]
+    if changed:
+        _save_mute_names(owner, changed)
+        _solve_mutes[owner.session_uid] = [_mute_identity(*entry) for entry in changed]
 
 
 def unmute_after_solve(owner):
-    names = owner.get(SOLVE_MUTED_PROP)
-    if names is None:
+    """Use live identities across renames; only a reloaded preview needs the saved names."""
+    live = _solve_mutes.pop(owner.session_uid, None)
+    saved = owner.get(SOLVE_MUTED_PROP)
+    if saved is None:
         return
-    data = owner.animation_data
-    for name in names:
-        track = data.nla_tracks.get(name) if data is not None else None
-        if track is not None:
-            track.mute = False
+    if live is not None:
+        unmute(live)
+        del owner[SOLVE_MUTED_PROP]
+        return
+    tracks = [track for track, roles in _our_tracks(owner) if roles.intersection(ROLES)]
+    for entry in saved:
+        name = entry if isinstance(entry, str) else entry['name']
+        matches = [track for track in tracks if track.name == name]
+        if not isinstance(entry, str) and 'strip' in entry:
+            matches = [track for track in matches if any(
+                strip.name == entry['strip'] and strip.action is not None and strip.action.name_full == entry['action']
+                for strip in track.strips)]
+        if len(matches) == 1:
+            matches[0].mute = False
     del owner[SOLVE_MUTED_PROP]
 
 
-def push_down(owner, after=None):
+def push_down(owner, after=None, batch=None):
     """Move the owner's active action into a new NLA track right above the track `after` (on top when None),
     keeping how it blends; returns the track, or None when there was nothing to push down."""
     data = owner.animation_data
@@ -304,43 +407,50 @@ def push_down(owner, after=None):
     slot = getattr(data, "action_slot", None)
     blend, extrapolation, influence = data.action_blend_type, data.action_extrapolation, data.action_influence
     start = action.frame_range[0]
-    track = data.nla_tracks.new(prev=after)
+    track = batch.track(data, after) if batch is not None else data.nla_tracks.new(prev=after)
     track.name = action.name
     strip = track.strips.new(action.name, int(math.floor(start)), action)
     if start != math.floor(start):
         strip.frame_start_ui = start
-    if slot is not None:
+    if slotted():
         strip.action_slot = slot
     strip.blend_type = blend
     strip.extrapolation = extrapolation
     if influence < 1.0:
-        strip.use_animated_influence = True
         strip.influence = influence
+        strip.use_animated_influence = True
     data.action = None
+    if batch is not None:
+        batch.watch(data, track)
+        batch.remember(owner, SOURCE_PROP)
     owner[SOURCE_PROP] = [track.name, action.name]
     return track
 
 
-def restore_pushed(owner):
+def restore_pushed(owner, batch=None):
     """Put back the active action `push_down` moved into the NLA, if its track is still as the bake left it."""
     info = owner.get(SOURCE_PROP)
     data = owner.animation_data
     if not info or data is None:
         return None
+    if batch is not None:
+        batch.remember(owner, SOURCE_PROP)
     del owner[SOURCE_PROP]
-    track = data.nla_tracks.get(info[0])
-    if track is None or len(track.strips) != 1 or data.action is not None:
+    track = pushed_source(data, info[0], info[1])
+    if track is None:
         return None
     strip = track.strips[0]
     action = strip.action
-    if action is None or action.name != info[1]:
-        return None
     slot = getattr(strip, "action_slot", None)
     blend, extrapolation = strip.blend_type, strip.extrapolation
     influence = strip.influence if strip.use_animated_influence else 1.0
-    data.nla_tracks.remove(track)
+    if batch is None:
+        data.nla_tracks.remove(track)
+    else:
+        batch.animation(owner)
+        batch.retire(data, track, keep_actions=True)
     data.action = action
-    if slot is not None:
+    if slotted():
         data.action_slot = slot
     data.action_blend_type = blend
     data.action_extrapolation = extrapolation
@@ -348,144 +458,107 @@ def restore_pushed(owner):
     return action
 
 
-def _track_below(data, track):
-    """The track right under `track` in the stack, or None."""
-    tracks = list(data.nla_tracks)
-    index = next(i for i, t in enumerate(tracks) if t == track)     # new wrappers each time: compare, not `is`
-    return tracks[index - 1] if index > 0 else None
-
-
 STRIP_PROPS = ("action_frame_start", "action_frame_end", "scale", "repeat", "blend_type", "extrapolation",
-               "blend_in", "blend_out", "use_auto_blend", "use_reverse", "use_sync_length", "use_animated_influence",
-               "influence", "mute")
+               "use_auto_blend", "use_reverse", "use_sync_length", "use_animated_time_cyclic", "mute")
 
 
-def _move_to_top(data, track):
+def strip_playback(strip):
+    """Persistent playback controls, not the evaluated influence or strip time at the current frame."""
+    return (getattr(strip, 'action_slot_handle', None), strip.frame_start, strip.frame_end,
+            tuple(getattr(strip, prop) for prop in STRIP_PROPS), strip.blend_in, strip.blend_out,
+            strip.use_animated_time, strip.use_animated_influence, len(strip.modifiers),
+            tuple((curve.data_path, curve.mute, tuple(point.co[:] for point in curve.keyframe_points))
+                  for curve in strip.fcurves))
+
+
+def _move_to_top(data, track, batch):
     """Recreate `track` with its strips on top of the stack (the API only adds tracks above another one)."""
-    top = data.nla_tracks.new()
+    top = batch.track(data)
     top.mute, top.lock = track.mute, track.lock
     for strip in track.strips:
         copy = top.strips.new(strip.name, int(math.floor(strip.frame_start)), strip.action)
-        if getattr(strip, "action_slot", None) is not None:
+        if slotted():
             copy.action_slot = strip.action_slot
         for prop in STRIP_PROPS:
             setattr(copy, prop, getattr(strip, prop))
         copy.frame_start_ui = strip.frame_start
-    name = track.name
-    data.nla_tracks.remove(track)
-    top.name = name
+        copy.frame_end = strip.frame_end
+        copy.influence = strip.influence
+        if not strip.use_auto_blend:
+            copy.blend_in, copy.blend_out = strip.blend_in, strip.blend_out
+        batch.moved_strips.append((copy, strip.name))
+    if [strip_playback(clip) for clip in top.strips] != [strip_playback(clip) for clip in track.strips]:
+        reject_lift(data.id_data, track, batch.error_type)
+    top.name = track.name
+    batch.watch(data, top)
+    batch.retire(data, track, keep_actions=True)
     return top
 
 
-def place_bake(owner, role, action, slot, start, refine_range):
-    """Put the bake `action` (role ARM or GUITAR) into the owner's NLA stack as described in the module notes.
-
-    The old bake track is removed, the active action is pushed down, and the new bake track goes right under the
-    refine track, which is created on top, with a new empty action spanning `refine_range`, if there is none.
-    Returns (bake strip, pushed-down track or None, the old bake actions for the caller to delete, messages).
-    """
-    data = owner.animation_data or owner.animation_data_create()
-    old_actions, messages = [], []
-    for track, roles in _our_tracks(owner):
-        if roles & set(BAKED):
-            old_actions += [strip.action for strip in track.strips if is_ours(strip.action)
-                            and strip.action[TAG] in BAKED]
-            data.nla_tracks.remove(track)
-    found = bake_strips(owner)
-    refine = found.get(REFINE)
-    below, lift = None, False
-    if refine is not None:
-        below = _track_below(data, refine[0])
-        lift = below is None        # nothing goes under the bottom track: the refine track moves up instead
-    elif PREP in found:
-        below = found[PREP][0]
-    pushed = push_down(owner, None if lift else below)
-    track = data.nla_tracks.new(prev=pushed if pushed is not None else below)
+def _layer_strip(batch, data, track, role, action, start, slot=None):
+    """New generated keys replace their channels; only hand corrections combine with the lower layers."""
     track.name = TRACK_NAMES[role]
-    strip = track.strips.new(action.name, int(math.floor(start)), action)
+    strip = track.strips.new(action.name, math.floor(start), action)
     if slot is not None:
         strip.action_slot = slot
-    strip.blend_type = 'REPLACE'
+    strip.blend_type = 'COMBINE' if role == REFINE else 'REPLACE'
     strip.extrapolation = 'NOTHING'
-    if lift:
-        _move_to_top(data, refine[0])
-    if refine is None:
-        empty = new_action(f"{owner.name}_GuitarRefine", REFINE)
+    batch.watch(data, track)
+    return strip
+
+
+def _place_layer(owner, role, action, slot, start, batch, refine_range=None):
+    """Insert next to the old layer while its tracks still serve as ordering anchors."""
+    data = batch.animation(owner)
+    roles, lift_roles = (ALL_ROLES, ROLES) if role == PREP else (ROLES, (REFINE,))
+    selected = checked_tracks(owner, roles, batch.error_type)
+    below, moving = check_placement(owner, selected, lift_roles, batch.error_type)
+    pushed = push_down(owner, below, batch)
+    track = batch.track(data, pushed if pushed is not None else below)
+    for old, old_role in selected:
+        if old_role not in lift_roles:
+            batch.retire(data, old)
+    batch.strips[action] = _layer_strip(batch, data, track, role, action, start, slot)
+    for other in moving:
+        _move_to_top(data, other, batch)
+    if refine_range is not None and not any(old_role == REFINE for _, old_role in selected):
+        empty = new_action(f"{owner.name}_GuitarRefine", REFINE, batch)
         empty.use_frame_range = True
         empty.frame_start, empty.frame_end = refine_range
-        refine_track = data.nla_tracks.new()
-        refine_track.name = TRACK_NAMES[REFINE]
-        refine_strip = refine_track.strips.new(empty.name, int(math.floor(refine_range[0])), empty)
-        refine_strip.blend_type = 'COMBINE'
-        refine_strip.extrapolation = 'NOTHING'
-    data.use_nla = True
-    return strip, pushed, old_actions, messages
+        _layer_strip(batch, data, batch.track(data), REFINE, empty, refine_range[0])
 
 
-def place_prep(owner, action, slot, start):
-    """Put the prep `action` into the owner's NLA stack: the old prep track is removed, the active action is
-    pushed down, and the prep track goes right above it, under the bake and refine tracks.
-    Returns (prep strip, the old prep actions for the caller to delete)."""
-    data = owner.animation_data or owner.animation_data_create()
-    old_actions = []
-    for track, roles in _our_tracks(owner):
-        if PREP in roles:
-            old_actions += [strip.action for strip in track.strips if is_ours(strip.action)
-                            and strip.action[TAG] == PREP]
-            data.nla_tracks.remove(track)
-    ours = [track for track, _ in _our_tracks(owner)]
-    below = _track_below(data, ours[0]) if ours else None
-    lift = bool(ours) and below is None     # the bake tracks are at the bottom: they move up above the prep
-    pushed = push_down(owner, None if lift else below)
-    track = data.nla_tracks.new(prev=pushed if pushed is not None else below)
-    track.name = TRACK_NAMES[PREP]
-    strip = track.strips.new(action.name, int(math.floor(start)), action)
-    if slot is not None:
-        strip.action_slot = slot
-    strip.blend_type = 'REPLACE'
-    strip.extrapolation = 'NOTHING'
-    if lift:
-        for other in ours:
-            _move_to_top(data, other)
-    data.use_nla = True
-    return strip, old_actions
+def place_bake(owner, role, action, slot, start, refine_range, batch):
+    """Stage the bake above all Prep tracks and below Refine, creating Refine only if missing."""
+    _place_layer(owner, role, action, slot, start, batch, refine_range)
 
 
-def _remove_tracks(owner, which):
-    """Remove the add-on's tracks whose roles `which` accepts; returns (removed actions, kept refine actions that
-    hold keys)."""
-    data = owner.animation_data
-    removed, kept = [], []
-    for track, roles in (_our_tracks(owner) if data is not None else ()):
-        if not which(roles):
-            continue
-        for strip in track.strips:
-            if is_ours(strip.action) and strip.action not in removed + kept:
-                (kept if strip.action[TAG] == REFINE and fcurves(strip.action) else removed).append(strip.action)
-        data.nla_tracks.remove(track)
-    return removed, kept
+def place_prep(owner, action, slot, start, batch):
+    """Stage the prep above the pushed-down action, under the bake and refine tracks."""
+    _place_layer(owner, PREP, action, slot, start, batch)
 
 
-def _after_removal(owner):
-    """Once neither a bake nor a prep is left, put back the action they pushed down and forget the static values;
-    put the static values back in any case."""
-    left = bool(_our_tracks(owner))
-    if not left and owner.animation_data is not None:
-        restore_pushed(owner)
-    apply_static(owner, forget=not left)
+def _remove_tracks(owner, roles, batch):
+    """Stage removal and source restoration without discarding the original tracks."""
+    tracks = checked_tracks(owner, roles)
+    kept = dict.fromkeys(strip.action for track, role in tracks if role == REFINE
+                         for strip in track.strips if fcurves(strip.action))
+    for action in kept:
+        batch.set(action, 'use_fake_user', True)
+    for track, _ in tracks:
+        batch.retire(owner.animation_data, track)
+    left = any(found.difference(roles) for _, found in _our_tracks(owner))
+    if not left:
+        restore_pushed(owner, batch)
+    apply_static(owner, forget=not left, batch=batch)
+    return list(kept)
 
 
-def remove_bake(owner):
-    """Remove the add-on's bake and refine tracks from `owner` (the prep track stays), and put back the static
-    values and, if no prep is left, the action the bake pushed down. Returns (removed actions, kept refine actions
-    that hold keys)."""
-    removed, kept = _remove_tracks(owner, lambda roles: PREP not in roles)
-    _after_removal(owner)
-    return removed, kept
+def remove_bake(owner, batch):
+    """Keep Prep and return the Refine Actions retained for their keys."""
+    return _remove_tracks(owner, ROLES, batch)
 
 
-def remove_prep(owner):
-    """Remove the prep track from `owner` (the bake stays), as `remove_bake` does. Returns the removed actions."""
-    removed, _ = _remove_tracks(owner, lambda roles: PREP in roles)
-    _after_removal(owner)
-    return removed
+def remove_prep(owner, batch):
+    """Remove Prep only; the bake stays."""
+    _remove_tracks(owner, (PREP,), batch)
